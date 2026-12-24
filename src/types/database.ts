@@ -157,6 +157,7 @@ export type Database = {
           selected_variants: NonNullable<Json>
           seller_earnings: number
           seller_id: string
+          stock_restored_at: string | null
           unit_price: number
           updated_at: string
         }
@@ -179,6 +180,7 @@ export type Database = {
           selected_variants?: NonNullable<Json>
           seller_earnings?: number
           seller_id: string
+          stock_restored_at?: string | null
           unit_price: number
           updated_at?: string
         }
@@ -200,6 +202,7 @@ export type Database = {
           selected_variants?: NonNullable<Json>
           seller_earnings?: number
           seller_id?: string
+          stock_restored_at?: string | null
           unit_price?: number
           updated_at?: string
         }
@@ -243,6 +246,9 @@ export type Database = {
       }
       orders: {
         Row: {
+          archive_reason: string | null
+          archived_at: string | null
+          archived_by: string | null
           cod_collected_at: string | null
           created_at: string
           currency: string
@@ -268,6 +274,9 @@ export type Database = {
         }
         ComputedFields: never
         Insert: {
+          archive_reason?: string | null
+          archived_at?: string | null
+          archived_by?: string | null
           cod_collected_at?: string | null
           created_at?: string
           currency?: string
@@ -292,6 +301,9 @@ export type Database = {
           updated_at?: string
         }
         Update: {
+          archive_reason?: string | null
+          archived_at?: string | null
+          archived_by?: string | null
           cod_collected_at?: string | null
           created_at?: string
           currency?: string
@@ -639,6 +651,8 @@ export type Database = {
           seller_id: string
           updated_at: string
           upi_id: string | null
+          verified_at: string | null
+          verified_by: string | null
         }
         ComputedFields: never
         Insert: {
@@ -659,6 +673,8 @@ export type Database = {
           seller_id: string
           updated_at?: string
           upi_id?: string | null
+          verified_at?: string | null
+          verified_by?: string | null
         }
         Update: {
           account_holder_name?: string | null
@@ -678,6 +694,8 @@ export type Database = {
           seller_id?: string
           updated_at?: string
           upi_id?: string | null
+          verified_at?: string | null
+          verified_by?: string | null
         }
         Relationships: [
           {
@@ -819,6 +837,10 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      admin_archive_order: {
+        Args: { p_order_id: string; p_reason?: string }
+        Returns: Json
+      }
       admin_cancel_order: {
         Args: { p_order_id: string; p_reason?: string }
         Returns: Json
@@ -826,6 +848,10 @@ export type Database = {
       admin_delete_order: { Args: { p_order_id: string }; Returns: Json }
       admin_delete_product: { Args: { p_product_id: string }; Returns: Json }
       admin_mark_cod_collected: { Args: { p_order_id: string }; Returns: Json }
+      admin_refund_order: {
+        Args: { p_order_id: string; p_reason?: string }
+        Returns: Json
+      }
       admin_toggle_product_active: {
         Args: { p_is_active: boolean; p_product_id: string }
         Returns: Json
@@ -845,6 +871,10 @@ export type Database = {
           p_payout_id: string
           p_utr_number?: string
         }
+        Returns: Json
+      }
+      admin_verify_seller_payout_method: {
+        Args: { p_method_id: string; p_verified: boolean }
         Returns: Json
       }
       attach_razorpay_order: {
@@ -921,6 +951,10 @@ export type Database = {
           p_notes?: string
           p_payment_method_id: string
         }
+        Returns: Json
+      }
+      seller_update_order_item_status: {
+        Args: { p_next_status: string; p_order_item_id: string }
         Returns: Json
       }
       update_seller_payout_status: {

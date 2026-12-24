@@ -37,14 +37,6 @@ import { createClient } from "@/lib/supabase/client";
 import { cn, formatCurrency } from "@/lib/utils";
 import type { Tables } from "@/types/database";
 
-type OrderStatus =
-  | "pending"
-  | "processing"
-  | "shipped"
-  | "delivered"
-  | "cancelled"
-  | "refunded";
-
 type DbProduct = Tables<"products">;
 type DbCategory = Tables<"categories">;
 
@@ -86,14 +78,25 @@ interface SellerDashboardClientProps {
   initialOrderItems: SellerOrderItemRow[];
 }
 
-const ORDER_STATUSES: OrderStatus[] = [
+type SellerOrderStatus = "processing" | "shipped" | "delivered";
+
+const ALL_ORDER_STATUSES = [
   "pending",
   "processing",
   "shipped",
   "delivered",
   "cancelled",
   "refunded",
-];
+] as const;
+
+const SELLER_ALLOWED_TRANSITIONS: Record<string, SellerOrderStatus[]> = {
+  pending: ["processing", "shipped"],
+  processing: ["shipped", "delivered"],
+  shipped: ["delivered"],
+  delivered: [],
+  cancelled: [],
+  refunded: [],
+};
 
 function statusBadgeVariant(status: string) {
   switch (status) {
@@ -238,7 +241,7 @@ export function SellerDashboardClient({
 
   const statusBreakdown = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const s of ORDER_STATUSES) counts[s] = 0;
+    for (const s of ALL_ORDER_STATUSES) counts[s] = 0;
     for (const item of orderItems) {
       counts[item.fulfillment_status] =
         (counts[item.fulfillment_status] ?? 0) + 1;
@@ -485,24 +488,31 @@ export function SellerDashboardClient({
 
   const handleUpdateOrderStatus = async (
     orderItemId: string,
-    status: OrderStatus
+    status: SellerOrderStatus
   ) => {
     setUpdatingOrderId(orderItemId);
     try {
       const supabase = createClient();
-      const { data, error } = await supabase
-        .from("order_items")
-        .update({ fulfillment_status: status })
-        .eq("id", orderItemId)
-        .eq("seller_id", profile.id)
-        .select("id, fulfillment_status")
-        .single();
+      const { data, error } = await supabase.rpc(
+        "seller_update_order_item_status",
+        {
+          p_order_item_id: orderItemId,
+          p_next_status: status,
+        }
+      );
 
       if (error) throw new Error(error.message);
+      const result = data as {
+        id: string;
+        fulfillment_status: string;
+      } | null;
       setOrderItems((prev) =>
         prev.map((item) =>
-          item.id === data.id
-            ? { ...item, fulfillment_status: data.fulfillment_status }
+          item.id === (result?.id ?? orderItemId)
+            ? {
+                ...item,
+                fulfillment_status: result?.fulfillment_status ?? status,
+              }
             : item
         )
       );
@@ -1088,29 +1098,49 @@ export function SellerDashboardClient({
                         {formatCurrency(Number(item.line_total))}
                       </td>
                       <td className="px-5 py-3.5">
-                        <div className="flex items-center gap-2">
-                          <select
-                            value={item.fulfillment_status}
-                            disabled={updatingOrderId === item.id}
-                            aria-label={`Fulfillment status for ${item.product_name}`}
-                            onChange={(e) =>
-                              handleUpdateOrderStatus(
-                                item.id,
-                                e.target.value as OrderStatus
-                              )
-                            }
-                            className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold capitalize text-slate-800 focus:border-slate-900 focus:outline-none disabled:opacity-60"
-                          >
-                            {ORDER_STATUSES.map((status) => (
-                              <option key={status} value={status}>
-                                {status}
-                              </option>
-                            ))}
-                          </select>
-                          {updatingOrderId === item.id && (
-                            <Loader2 className="h-4 w-4 animate-spin text-blue-700" />
-                          )}
-                        </div>
+                        {(() => {
+                          const nextOptions =
+                            SELLER_ALLOWED_TRANSITIONS[item.fulfillment_status] ?? [];
+                          const isLocked = nextOptions.length === 0;
+                          if (isLocked) {
+                            return (
+                              <Badge
+                                variant={statusBadgeVariant(item.fulfillment_status)}
+                                className="capitalize"
+                              >
+                                {item.fulfillment_status}
+                              </Badge>
+                            );
+                          }
+                          return (
+                            <div className="flex items-center gap-2">
+                              <select
+                                value={item.fulfillment_status}
+                                disabled={updatingOrderId === item.id}
+                                aria-label={`Fulfillment status for ${item.product_name}`}
+                                onChange={(e) => {
+                                  const next = e.target.value as SellerOrderStatus;
+                                  if (next !== item.fulfillment_status) {
+                                    handleUpdateOrderStatus(item.id, next);
+                                  }
+                                }}
+                                className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold capitalize text-slate-800 focus:border-slate-900 focus:outline-none disabled:opacity-60"
+                              >
+                                <option value={item.fulfillment_status} disabled>
+                                  {item.fulfillment_status}
+                                </option>
+                                {nextOptions.map((status) => (
+                                  <option key={status} value={status}>
+                                    {status}
+                                  </option>
+                                ))}
+                              </select>
+                              {updatingOrderId === item.id && (
+                                <Loader2 className="h-4 w-4 animate-spin text-blue-700" />
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                     </tr>
                   ))}
@@ -1129,7 +1159,7 @@ export function SellerDashboardClient({
               Fulfillment Breakdown
             </h2>
             <div className="space-y-3">
-              {ORDER_STATUSES.map((status) => {
+              {ALL_ORDER_STATUSES.map((status) => {
                 const count = statusBreakdown[status] ?? 0;
                 const pct =
                   orderItems.length > 0

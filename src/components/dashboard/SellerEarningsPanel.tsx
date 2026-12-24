@@ -8,6 +8,7 @@ import {
   Clock,
   IndianRupee,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -156,6 +157,16 @@ export function SellerEarningsPanel() {
   const [savingMethod, setSavingMethod] = useState(false);
   const [removingMethodId, setRemovingMethodId] = useState<string | null>(null);
 
+  // Edit payment method state (triggers automatic DB reverification on change)
+  const [editingMethod, setEditingMethod] = useState<PaymentMethodRow | null>(null);
+  const [editLabel, setEditLabel] = useState("");
+  const [editUpiId, setEditUpiId] = useState("");
+  const [editHolderName, setEditHolderName] = useState("");
+  const [editBankName, setEditBankName] = useState("");
+  const [editAccountNumber, setEditAccountNumber] = useState("");
+  const [editIfscCode, setEditIfscCode] = useState("");
+  const [updatingMethod, setUpdatingMethod] = useState(false);
+
   // Payout request form
   const [selectedMethodId, setSelectedMethodId] = useState("");
   const [payoutAmount, setPayoutAmount] = useState("");
@@ -244,7 +255,7 @@ export function SellerEarningsPanel() {
         return;
       }
 
-      showToast("Payout method saved securely.");
+      showToast("Payout method saved. Admin verification is required before payouts.");
       setShowAddMethod(false);
       setLabel("");
       setUpiId("");
@@ -257,6 +268,66 @@ export function SellerEarningsPanel() {
       showToast("Network error saving payout method.", "info");
     } finally {
       setSavingMethod(false);
+    }
+  };
+
+  const openEditMethod = (method: PaymentMethodRow) => {
+    setEditingMethod(method);
+    setEditLabel(method.label ?? "");
+    setEditUpiId(method.upi_id ?? "");
+    setEditHolderName(method.account_holder_name ?? "");
+    setEditBankName(method.bank_name ?? "");
+    setEditAccountNumber("");
+    setEditIfscCode(method.ifsc_code ?? "");
+  };
+
+  const handleSaveEditMethod = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingMethod || updatingMethod) return;
+    setUpdatingMethod(true);
+    try {
+      const payload =
+        editingMethod.method_type === "upi"
+          ? {
+              id: editingMethod.id,
+              label: editLabel.trim() || undefined,
+              upiId: editUpiId.trim(),
+            }
+          : {
+              id: editingMethod.id,
+              label: editLabel.trim() || undefined,
+              accountHolderName: editHolderName.trim(),
+              bankName: editBankName.trim(),
+              accountNumber: editAccountNumber.trim() || undefined,
+              ifscCode: editIfscCode.trim().toUpperCase(),
+            };
+
+      const res = await tabFetch("/api/seller/payment-methods", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        reverificationRequired?: boolean;
+      };
+      if (!res.ok) {
+        showToast(data.error || "Could not update payout method.", "info");
+        return;
+      }
+
+      showToast(
+        data.reverificationRequired
+          ? "Payout details updated. Verification reset — admin must reverify before payouts."
+          : "Payout method updated.",
+        data.reverificationRequired ? "info" : undefined
+      );
+      setEditingMethod(null);
+      await loadData(true);
+    } catch {
+      showToast("Network error updating payout method.", "info");
+    } finally {
+      setUpdatingMethod(false);
     }
   };
 
@@ -292,8 +363,16 @@ export function SellerEarningsPanel() {
     e.preventDefault();
     if (requestingPayout) return;
     const amt = Number(payoutAmount);
-    if (!selectedMethodId) {
+    const chosenMethod = methods.find((m) => m.id === selectedMethodId);
+    if (!chosenMethod) {
       showToast("Add or select a payout method first.", "info");
+      return;
+    }
+    if (!chosenMethod.is_verified) {
+      showToast(
+        "This payout method must be verified by an admin before requesting a payout.",
+        "info"
+      );
       return;
     }
     if (!Number.isFinite(amt) || amt <= 0) {
@@ -583,8 +662,13 @@ export function SellerEarningsPanel() {
                           {m.label ?? (m.method_type === "upi" ? "UPI ID" : m.bank_name)}
                         </p>
                         {m.is_default && <Badge variant="blue">Default</Badge>}
-                        {m.is_verified && (
-                          <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                        {m.is_verified ? (
+                          <Badge variant="emerald">
+                            <ShieldCheck className="mr-1 h-3 w-3" />
+                            Verified
+                          </Badge>
+                        ) : (
+                          <Badge variant="amber">Pending Verification</Badge>
                         )}
                       </div>
                       <p className="truncate font-mono text-xs text-slate-600">
@@ -595,6 +679,14 @@ export function SellerEarningsPanel() {
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => openEditMethod(m)}
+                      title="Edit payout details (resets verification)"
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-800"
+                    >
+                      <Pencil className="h-4 w-4" />
+                    </button>
                     {!m.is_default && (
                       <button
                         type="button"
@@ -653,10 +745,22 @@ export function SellerEarningsPanel() {
                       {m.method_type === "upi"
                         ? `UPI — ${m.upi_id}`
                         : `${m.bank_name} ••••${m.account_number_last4}`}
+                      {m.is_verified ? " (Verified)" : " (Pending verification)"}
                     </option>
                   ))
                 )}
               </select>
+              {(() => {
+                const chosen = methods.find((m) => m.id === selectedMethodId);
+                if (chosen && !chosen.is_verified) {
+                  return (
+                    <p className="text-[11px] font-medium text-amber-700">
+                      This payout method requires admin verification before you can submit a payout request.
+                    </p>
+                  );
+                }
+                return null;
+              })()}
             </div>
 
             <Input
@@ -684,6 +788,7 @@ export function SellerEarningsPanel() {
               disabled={
                 requestingPayout ||
                 methods.length === 0 ||
+                !methods.find((m) => m.id === selectedMethodId)?.is_verified ||
                 Number(summary.available_balance) <= 0
               }
             >
@@ -702,6 +807,83 @@ export function SellerEarningsPanel() {
           </form>
         </section>
       </div>
+
+      {/* Edit Payout Method Modal */}
+      {editingMethod && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-slate-950/55 backdrop-blur-[2px]"
+            onClick={() => !updatingMethod && setEditingMethod(null)}
+          />
+          <form
+            onSubmit={handleSaveEditMethod}
+            className="relative z-10 w-full max-w-md space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+          >
+            <div>
+              <h3 className="text-lg font-bold text-slate-950">
+                Edit Payout Method
+              </h3>
+              <p className="mt-1 text-xs text-amber-700">
+                Changing UPI or bank details automatically resets verification. An admin must reverify this method before payouts can be requested.
+              </p>
+            </div>
+            <Input
+              label="Label"
+              value={editLabel}
+              onChange={(e) => setEditLabel(e.target.value)}
+            />
+            {editingMethod.method_type === "upi" ? (
+              <Input
+                label="UPI ID"
+                required
+                placeholder="store@okaxis"
+                value={editUpiId}
+                onChange={(e) => setEditUpiId(e.target.value)}
+              />
+            ) : (
+              <>
+                <Input
+                  label="Account holder name"
+                  required
+                  value={editHolderName}
+                  onChange={(e) => setEditHolderName(e.target.value)}
+                />
+                <Input
+                  label="Bank name"
+                  required
+                  value={editBankName}
+                  onChange={(e) => setEditBankName(e.target.value)}
+                />
+                <Input
+                  label="New account number (leave blank to keep current)"
+                  placeholder={`Currently ending in ${editingMethod.account_number_last4 ?? "XXXX"}`}
+                  value={editAccountNumber}
+                  onChange={(e) => setEditAccountNumber(e.target.value)}
+                />
+                <Input
+                  label="IFSC code"
+                  required
+                  value={editIfscCode}
+                  onChange={(e) => setEditIfscCode(e.target.value.toUpperCase())}
+                />
+              </>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={updatingMethod}
+                onClick={() => setEditingMethod(null)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={updatingMethod}>
+                {updatingMethod ? "Saving..." : "Save Changes"}
+              </Button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Payout Transaction History */}
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">

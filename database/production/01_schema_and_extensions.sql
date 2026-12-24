@@ -217,6 +217,8 @@ create table if not exists public.seller_payment_methods (
   razorpay_fund_account_id text,
   is_default boolean not null default false,
   is_verified boolean not null default false,
+  verified_at timestamptz,
+  verified_by text,
   is_active boolean not null default true,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
@@ -265,6 +267,9 @@ create table if not exists public.orders (
   notes text,
   paid_at timestamptz,
   cod_collected_at timestamptz,
+  archived_at timestamptz,
+  archived_by uuid references public.profiles(id) on delete set null,
+  archive_reason text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -273,6 +278,9 @@ create index if not exists orders_customer_id_idx on public.orders (customer_id)
 create index if not exists orders_status_idx on public.orders (status);
 create index if not exists orders_payment_status_idx on public.orders (payment_status);
 create index if not exists orders_created_at_idx on public.orders (created_at desc);
+create index if not exists orders_archived_at_idx
+  on public.orders (archived_at)
+  where archived_at is not null;
 create index if not exists orders_idempotency_key_idx
   on public.orders (idempotency_key)
   where idempotency_key is not null;
@@ -361,6 +369,7 @@ create table if not exists public.order_items (
   payout_id uuid references public.seller_payouts(id) on delete set null,
   fulfillment_status text not null default 'pending'
     check (fulfillment_status in ('pending', 'processing', 'shipped', 'delivered', 'cancelled', 'refunded')),
+  stock_restored_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );

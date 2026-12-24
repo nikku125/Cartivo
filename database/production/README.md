@@ -8,7 +8,7 @@ Open **Supabase Dashboard → `Cartivo-Production` → SQL Editor**, paste and r
 
 1. `01_schema_and_extensions.sql` — Extensions (`pgcrypto`), `private` schema, all 12 tables, constraints, indexes, and `updated_at` triggers.
 2. `02_auth_helpers_grants_rls_storage.sql` — `private.is_*` helpers, **explicit schema/table/column API grants** for `anon`, `authenticated`, and `service_role`, consolidated RLS on all 12 tables, `product-images` & `avatars` Storage buckets + RLS (**includes admin delete fix on `product-images`**).
-3. `03_auth_trigger_and_rpcs.sql` — `on_auth_user_created` trigger (`customer`/`seller` only), `get_public_sellers`, `place_order`, `cancel_order`, `get_seller_payout_summary`, `request_seller_payout`, 5 `service_role` payment settlement RPCs, and 8 admin RPCs.
+3. `03_auth_trigger_and_rpcs.sql` — `on_auth_user_created` trigger (`customer`/`seller` only), payout-verification & financial-delete protection triggers, `get_public_sellers`, `place_order`, `cancel_order`, `seller_update_order_item_status`, `get_seller_payout_summary`, `request_seller_payout`, 5 `service_role` payment settlement RPCs, and 11 admin RPCs (including `admin_refund_order`, `admin_archive_order`, `admin_verify_seller_payout_method`).
 4. `04_reference_config.sql` — 6 marketplace categories + initial `10.00%` global commission rule (no users/products/orders).
 
 ## 2. Verify Setup in SQL Editor
@@ -78,3 +78,6 @@ In **`Cartivo-Production` → Authentication**:
 2. **Admin Storage Delete Fix:** `004_storage_product_images.sql` only allowed owning sellers to delete from `product-images`; `02_auth_helpers_grants_rls_storage.sql` adds `or (select private.is_admin())` so Admin product removal cleanly deletes uploaded images in production.
 3. **Consolidated UPI Regex (`{2,200}`):** Uses the fixed PostgreSQL-compatible repetition count (dev migration `010` had `{2,256}` initially before patching live).
 4. **No Redundant Function Overloads:** `place_order` and `cancel_order` are created once in their final secure versions.
+5. **Order Fulfillment Security:** Revoked direct client `UPDATE` on `order_items`; sellers can only advance fulfillment (`processing` / `shipped` / `delivered`) through `seller_update_order_item_status()`. Added `stock_restored_at` idempotency guard and `admin_refund_order()` to prevent duplicate stock restoration or duplicate refunds.
+6. **Seller Payout Verification Hardening:** `private.enforce_payout_method_verification()` resets `is_verified`, `verified_at`, `verified_by`, and `razorpay_fund_account_id` whenever UPI/bank details change, `account_number_encrypted` is excluded from `authenticated` `SELECT`, and `request_seller_payout()` + payout status RPCs require `is_verified = true`.
+7. **Financial Record Protection & Safe Archival:** `BEFORE DELETE` triggers block deleting settled/refunded orders, settled payments, and processing/completed payouts. Added `orders.archived_at` soft-archival and `admin_archive_order()`, restricting `admin_delete_order()` strictly to unpaid non-settled orders.

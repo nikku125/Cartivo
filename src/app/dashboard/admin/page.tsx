@@ -46,10 +46,29 @@ export default function AdminDashboardPage() {
       shipping_email: string;
       shipping_phone: string | null;
       notes: string | null;
+      archived_at: string | null;
+      archive_reason: string | null;
       created_at: string;
       order_items: unknown;
     }>;
     payouts: Tables<"seller_payouts">[];
+    payoutMethods: Array<{
+      id: string;
+      seller_id: string;
+      method_type: string;
+      label: string | null;
+      upi_id: string | null;
+      account_holder_name: string | null;
+      bank_name: string | null;
+      account_number_last4: string | null;
+      ifsc_code: string | null;
+      is_default: boolean;
+      is_verified: boolean;
+      verified_at: string | null;
+      verified_by: string | null;
+      is_active: boolean;
+      created_at: string;
+    }>;
     commissions: Tables<"platform_commissions">[];
   } | null>(null);
 
@@ -59,8 +78,14 @@ export default function AdminDashboardPage() {
     const supabase = createClient();
 
     (async () => {
-      const [profilesRes, productsRes, ordersRes, payoutsRes, commissionsRes] =
-        await Promise.all([
+      const [
+        profilesRes,
+        productsRes,
+        ordersRes,
+        payoutsRes,
+        payoutMethodsRes,
+        commissionsRes,
+      ] = await Promise.all([
           supabase
             .from("profiles")
             .select(
@@ -76,12 +101,20 @@ export default function AdminDashboardPage() {
           supabase
             .from("orders")
             .select(
-              "id, order_number, customer_id, status, payment_method, payment_status, subtotal, total_amount, shipping_name, shipping_email, shipping_phone, notes, created_at, order_items (id, product_name, quantity, line_total, commission_amount, seller_earnings, earnings_status, fulfillment_status)"
+              "id, order_number, customer_id, status, payment_method, payment_status, subtotal, total_amount, shipping_name, shipping_email, shipping_phone, notes, archived_at, archive_reason, created_at, order_items (id, product_name, quantity, line_total, commission_amount, seller_earnings, earnings_status, fulfillment_status)"
             )
             .order("created_at", { ascending: false }),
           supabase
             .from("seller_payouts")
             .select("*")
+            .order("created_at", { ascending: false }),
+          supabase
+            .from("seller_payment_methods")
+            .select(
+              "id, seller_id, method_type, label, upi_id, account_holder_name, bank_name, account_number_last4, ifsc_code, is_default, is_verified, verified_at, verified_by, is_active, created_at"
+            )
+            .eq("is_active", true)
+            .order("is_verified", { ascending: true })
             .order("created_at", { ascending: false }),
           supabase
             .from("platform_commissions")
@@ -97,6 +130,7 @@ export default function AdminDashboardPage() {
         products: productsRes.data ?? [],
         orders: ordersRes.data ?? [],
         payouts: payoutsRes.data ?? [],
+        payoutMethods: payoutMethodsRes.data ?? [],
         commissions: commissionsRes.data ?? [],
       });
       setLoading(false);
@@ -126,6 +160,7 @@ export default function AdminDashboardPage() {
       initialProducts={state.products}
       initialOrders={state.orders}
       initialPayouts={state.payouts}
+      initialPayoutMethods={state.payoutMethods}
       initialCommissions={state.commissions}
     />
   );

@@ -192,16 +192,36 @@ grant select, insert, update, delete on table public.carts to authenticated;
 grant select, insert, update, delete on table public.cart_items to authenticated;
 grant select, insert, delete on table public.wishlists to authenticated;
 
--- Orders & Order Items: NO direct client INSERT (enforced strictly via place_order RPC)
+-- Orders & Order Items: NO direct client INSERT or UPDATE.
+-- All order status transitions, cancellations, refunds & archival go strictly through RPCs.
 grant select on table public.orders to authenticated;
 grant select on table public.order_items to authenticated;
-grant update (fulfillment_status) on table public.order_items to authenticated;
 
 -- Commissions: read-only to authenticated users (writes via admin RPC / service_role only)
 grant select on table public.platform_commissions to authenticated;
 
--- Seller Payment Methods: sellers manage own payout destinations (excludes is_verified & Route IDs)
-grant select, insert, delete on table public.seller_payment_methods to authenticated;
+-- Seller Payment Methods: sellers manage own payout destinations.
+-- SELECT excludes account_number_encrypted ciphertext (server-only via service_role).
+-- UPDATE excludes is_verified, verified_at, verified_by, method_type & Route IDs.
+grant select (
+  id,
+  seller_id,
+  method_type,
+  label,
+  upi_id,
+  account_holder_name,
+  bank_name,
+  account_number_last4,
+  ifsc_code,
+  is_default,
+  is_verified,
+  verified_at,
+  verified_by,
+  is_active,
+  created_at,
+  updated_at
+) on table public.seller_payment_methods to authenticated;
+grant insert, delete on table public.seller_payment_methods to authenticated;
 grant update (
   label,
   upi_id,
@@ -387,12 +407,9 @@ create policy order_items_select_customer_or_seller
     or (select private.is_admin())
   );
 
+-- Direct seller UPDATE on order_items is intentionally disabled.
+-- Sellers transition fulfillment statuses strictly through public.seller_update_order_item_status().
 drop policy if exists order_items_update_seller on public.order_items;
-create policy order_items_update_seller
-  on public.order_items for update
-  to authenticated
-  using ((select auth.uid()) = seller_id and (select private.is_seller()))
-  with check ((select auth.uid()) = seller_id and (select private.is_seller()));
 
 -- WISHLISTS
 drop policy if exists wishlists_select_own on public.wishlists;
@@ -431,7 +448,10 @@ drop policy if exists seller_payment_methods_select_own on public.seller_payment
 create policy seller_payment_methods_select_own
   on public.seller_payment_methods for select
   to authenticated
-  using ((select auth.uid()) = seller_id and (select private.is_seller()));
+  using (
+    ((select auth.uid()) = seller_id and (select private.is_seller()))
+    or (select private.is_admin())
+  );
 
 drop policy if exists seller_payment_methods_insert_own on public.seller_payment_methods;
 create policy seller_payment_methods_insert_own

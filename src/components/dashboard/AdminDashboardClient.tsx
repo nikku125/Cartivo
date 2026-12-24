@@ -2,6 +2,7 @@
 
 import { useMemo, useState, type FormEvent } from "react";
 import {
+  Archive,
   Ban,
   Banknote,
   Box,
@@ -12,6 +13,7 @@ import {
   Loader2,
   Percent,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   ShoppingBag,
@@ -80,8 +82,28 @@ interface AdminOrderRow {
   shipping_email: string;
   shipping_phone: string | null;
   notes: string | null;
+  archived_at: string | null;
+  archive_reason: string | null;
   created_at: string;
   order_items: AdminOrderItemRow[] | unknown;
+}
+
+interface AdminPayoutMethodRow {
+  id: string;
+  seller_id: string;
+  method_type: string;
+  label: string | null;
+  upi_id: string | null;
+  account_holder_name: string | null;
+  bank_name: string | null;
+  account_number_last4: string | null;
+  ifsc_code: string | null;
+  is_default: boolean;
+  is_verified: boolean;
+  verified_at: string | null;
+  verified_by: string | null;
+  is_active: boolean;
+  created_at: string;
 }
 
 type PayoutRow = Tables<"seller_payouts">;
@@ -93,6 +115,7 @@ interface AdminDashboardClientProps {
   initialProducts: AdminProductRow[];
   initialOrders: AdminOrderRow[];
   initialPayouts: PayoutRow[];
+  initialPayoutMethods: AdminPayoutMethodRow[];
   initialCommissions: CommissionRow[];
 }
 
@@ -135,6 +158,7 @@ export function AdminDashboardClient({
   initialProducts,
   initialOrders,
   initialPayouts,
+  initialPayoutMethods,
   initialCommissions,
 }: AdminDashboardClientProps) {
   const { showToast } = useToast();
@@ -144,11 +168,14 @@ export function AdminDashboardClient({
   const [products, setProducts] = useState<AdminProductRow[]>(initialProducts);
   const [orders, setOrders] = useState<AdminOrderRow[]>(initialOrders);
   const [payouts, setPayouts] = useState<PayoutRow[]>(initialPayouts);
+  const [payoutMethods, setPayoutMethods] =
+    useState<AdminPayoutMethodRow[]>(initialPayoutMethods);
   const [commissions, setCommissions] =
     useState<CommissionRow[]>(initialCommissions);
 
   const [refreshing, setRefreshing] = useState(false);
   const [orderSearch, setOrderSearch] = useState("");
+  const [showArchivedOrders, setShowArchivedOrders] = useState(false);
   const [productSearch, setProductSearch] = useState("");
   const [userSearch, setUserSearch] = useState("");
 
@@ -157,6 +184,14 @@ export function AdminDashboardClient({
     null
   );
   const [cancelReason, setCancelReason] = useState("");
+  const [refundingOrder, setRefundingOrder] = useState<AdminOrderRow | null>(
+    null
+  );
+  const [refundReason, setRefundReason] = useState("");
+  const [archivingOrder, setArchivingOrder] = useState<AdminOrderRow | null>(
+    null
+  );
+  const [archiveReason, setArchiveReason] = useState("");
   const [deletingOrder, setDeletingOrder] = useState<AdminOrderRow | null>(null);
   const [deletingProduct, setDeletingProduct] =
     useState<AdminProductRow | null>(null);
@@ -207,14 +242,17 @@ export function AdminDashboardClient({
 
   const filteredOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
-    if (!q) return orders;
-    return orders.filter(
-      (o) =>
+    return orders.filter((o) => {
+      const isArchived = Boolean(o.archived_at);
+      if (showArchivedOrders !== isArchived) return false;
+      if (!q) return true;
+      return (
         o.order_number.toLowerCase().includes(q) ||
         o.shipping_name.toLowerCase().includes(q) ||
         o.shipping_email.toLowerCase().includes(q)
-    );
-  }, [orders, orderSearch]);
+      );
+    });
+  }, [orders, orderSearch, showArchivedOrders]);
 
   const filteredProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
@@ -252,7 +290,7 @@ export function AdminDashboardClient({
     setRefreshing(true);
     try {
       const supabase = createClient();
-      const [pr, pd, or, py, cm] = await Promise.all([
+      const [pr, pd, or, py, pm, cm] = await Promise.all([
         supabase
           .from("profiles")
           .select("id, email, full_name, role, store_name, is_verified_seller, phone, created_at")
@@ -264,12 +302,20 @@ export function AdminDashboardClient({
         supabase
           .from("orders")
           .select(
-            "id, order_number, customer_id, status, payment_method, payment_status, subtotal, total_amount, shipping_name, shipping_email, shipping_phone, notes, created_at, order_items (id, product_name, quantity, line_total, commission_amount, seller_earnings, earnings_status, fulfillment_status)"
+            "id, order_number, customer_id, status, payment_method, payment_status, subtotal, total_amount, shipping_name, shipping_email, shipping_phone, notes, archived_at, archive_reason, created_at, order_items (id, product_name, quantity, line_total, commission_amount, seller_earnings, earnings_status, fulfillment_status)"
           )
           .order("created_at", { ascending: false }),
         supabase
           .from("seller_payouts")
           .select("*")
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("seller_payment_methods")
+          .select(
+            "id, seller_id, method_type, label, upi_id, account_holder_name, bank_name, account_number_last4, ifsc_code, is_default, is_verified, verified_at, verified_by, is_active, created_at"
+          )
+          .eq("is_active", true)
+          .order("is_verified", { ascending: true })
           .order("created_at", { ascending: false }),
         supabase
           .from("platform_commissions")
@@ -281,6 +327,7 @@ export function AdminDashboardClient({
       if (pd.data) setProducts(pd.data);
       if (or.data) setOrders(or.data);
       if (py.data) setPayouts(py.data);
+      if (pm.data) setPayoutMethods(pm.data);
       if (cm.data) setCommissions(cm.data);
       showToast("Admin data synced.");
     } finally {
@@ -304,6 +351,73 @@ export function AdminDashboardClient({
       showToast(`Order ${cancellingOrder.order_number} cancelled & stock restored.`);
       setCancellingOrder(null);
       setCancelReason("");
+      await handleRefresh();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRefundOrder = async () => {
+    if (!refundingOrder) return;
+    setBusyId(refundingOrder.id);
+    try {
+      const supabase = createClient();
+      const { error } = await supabase.rpc("admin_refund_order", {
+        p_order_id: refundingOrder.id,
+        p_reason: refundReason.trim() || undefined,
+      });
+      if (error) {
+        showToast(error.message, "info");
+        return;
+      }
+      showToast(`Order ${refundingOrder.order_number} marked refunded.`);
+      setRefundingOrder(null);
+      setRefundReason("");
+      await handleRefresh();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleArchiveOrder = async () => {
+    if (!archivingOrder) return;
+    setBusyId(archivingOrder.id);
+    try {
+      const supabase = createClient();
+      const { error } = await supabase.rpc("admin_archive_order", {
+        p_order_id: archivingOrder.id,
+        p_reason: archiveReason.trim() || undefined,
+      });
+      if (error) {
+        showToast(error.message, "info");
+        return;
+      }
+      showToast(`Order ${archivingOrder.order_number} archived safely.`);
+      setArchivingOrder(null);
+      setArchiveReason("");
+      await handleRefresh();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleTogglePayoutMethodVerified = async (method: AdminPayoutMethodRow) => {
+    setBusyId(method.id);
+    try {
+      const supabase = createClient();
+      const { error } = await supabase.rpc("admin_verify_seller_payout_method", {
+        p_method_id: method.id,
+        p_verified: !method.is_verified,
+      });
+      if (error) {
+        showToast(error.message, "info");
+        return;
+      }
+      showToast(
+        !method.is_verified
+          ? "Payout method verified. Seller can now request payouts."
+          : "Payout method verification revoked."
+      );
       await handleRefresh();
     } finally {
       setBusyId(null);
@@ -641,9 +755,37 @@ export function AdminDashboardClient({
       {activeTab === "orders" && (
         <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
-            <h2 className="text-base font-bold text-slate-950">
-              All Customer Orders ({filteredOrders.length})
-            </h2>
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="text-base font-bold text-slate-950">
+                {showArchivedOrders ? "Archived Orders" : "Active Customer Orders"} ({filteredOrders.length})
+              </h2>
+              <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setShowArchivedOrders(false)}
+                  className={cn(
+                    "rounded-lg px-2.5 py-1 transition",
+                    !showArchivedOrders
+                      ? "bg-white text-slate-950 shadow-sm"
+                      : "text-slate-500 hover:text-slate-800"
+                  )}
+                >
+                  Active
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowArchivedOrders(true)}
+                  className={cn(
+                    "rounded-lg px-2.5 py-1 transition",
+                    showArchivedOrders
+                      ? "bg-white text-slate-950 shadow-sm"
+                      : "text-slate-500 hover:text-slate-800"
+                  )}
+                >
+                  Archived
+                </button>
+              </div>
+            </div>
             <div className="relative w-full max-w-xs">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
@@ -671,11 +813,27 @@ export function AdminDashboardClient({
               <tbody className="divide-y divide-slate-100">
                 {filteredOrders.map((order) => {
                   const canCancel =
-                    order.status !== "cancelled" && order.status !== "refunded";
+                    !order.archived_at &&
+                    order.status !== "cancelled" &&
+                    order.status !== "refunded";
                   const canCollectCod =
                     order.payment_method === "cod" &&
                     order.payment_status === "pending" &&
                     canCancel;
+                  const canRefund =
+                    !order.archived_at &&
+                    order.status !== "refunded" &&
+                    (order.payment_status === "paid" ||
+                      order.payment_status === "cod_collected" ||
+                      order.payment_status === "refund_pending");
+                  const hasFinancialRecord =
+                    order.payment_status === "paid" ||
+                    order.payment_status === "cod_collected" ||
+                    order.payment_status === "refund_pending" ||
+                    order.payment_status === "refunded" ||
+                    order.status === "shipped" ||
+                    order.status === "delivered" ||
+                    order.status === "refunded";
                   return (
                     <tr key={order.id} className="hover:bg-slate-50/60">
                       <td className="px-5 py-3.5">
@@ -744,16 +902,42 @@ export function AdminDashboardClient({
                               Cancel
                             </Button>
                           )}
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={busyId === order.id}
-                            onClick={() => setDeletingOrder(order)}
-                            className="h-8 px-2.5 text-xs text-rose-600 border-rose-200 hover:bg-rose-50"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Delete
-                          </Button>
+                          {canRefund && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busyId === order.id}
+                              onClick={() => setRefundingOrder(order)}
+                              className="h-8 px-2.5 text-xs text-blue-700 border-blue-200 hover:bg-blue-50"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Refund
+                            </Button>
+                          )}
+                          {!order.archived_at && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busyId === order.id}
+                              onClick={() => setArchivingOrder(order)}
+                              className="h-8 px-2.5 text-xs text-slate-700 border-slate-200 hover:bg-slate-50"
+                            >
+                              <Archive className="h-3.5 w-3.5" />
+                              Archive
+                            </Button>
+                          )}
+                          {!hasFinancialRecord && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busyId === order.id}
+                              onClick={() => setDeletingOrder(order)}
+                              className="h-8 px-2.5 text-xs text-rose-600 border-rose-200 hover:bg-rose-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </Button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -974,13 +1158,78 @@ export function AdminDashboardClient({
 
       {/* PAYOUTS TAB */}
       {activeTab === "payouts" && (
+        <div className="space-y-6">
+        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+          <div className="border-b border-slate-100 px-5 py-4">
+            <h2 className="text-base font-bold text-slate-950">
+              Seller Payout Methods ({payoutMethods.length})
+            </h2>
+            <p className="text-xs text-slate-500">
+              Sellers cannot request payouts until their UPI ID or bank account is verified. Changing details resets verification automatically.
+            </p>
+          </div>
+          {payoutMethods.length === 0 ? (
+            <div className="px-5 py-8 text-center text-xs text-slate-500">
+              No active seller payout methods submitted yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] text-left text-sm">
+                <thead className="bg-slate-50 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-5 py-3">Seller</th>
+                    <th className="px-4 py-3">Type</th>
+                    <th className="px-4 py-3">Destination</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-5 py-3 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {payoutMethods.map((m) => (
+                    <tr key={m.id} className="hover:bg-slate-50/60">
+                      <td className="px-5 py-3.5 text-xs font-semibold text-slate-900">
+                        {sellerMap.get(m.seller_id) ?? m.seller_id}
+                      </td>
+                      <td className="px-4 py-3.5 text-xs uppercase text-slate-600">
+                        {m.method_type === "upi" ? "UPI" : "Bank"}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-xs text-slate-700">
+                        {m.method_type === "upi"
+                          ? m.upi_id
+                          : `${m.bank_name} · ••••${m.account_number_last4} · ${m.ifsc_code}`}
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <Badge variant={m.is_verified ? "emerald" : "amber"}>
+                          {m.is_verified ? "Verified" : "Pending Verification"}
+                        </Badge>
+                      </td>
+                      <td className="px-5 py-3.5 text-right">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busyId === m.id}
+                          onClick={() => handleTogglePayoutMethodVerified(m)}
+                          className="h-8 px-2.5 text-xs"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          {m.is_verified ? "Revoke" : "Verify"}
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
         <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
           <div className="border-b border-slate-100 px-5 py-4">
             <h2 className="text-base font-bold text-slate-950">
               Seller Payout Requests ({payouts.length})
             </h2>
             <p className="text-xs text-slate-500">
-              Payouts require a verified UTR number before being marked completed.
+              Payouts require a verified destination and UTR number before being marked completed.
             </p>
           </div>
           {payouts.length === 0 ? (
@@ -1077,6 +1326,7 @@ export function AdminDashboardClient({
             </div>
           )}
         </section>
+        </div>
       )}
 
       {/* COMMISSIONS TAB */}
@@ -1192,6 +1442,90 @@ export function AdminDashboardClient({
         </div>
       )}
 
+      {/* REFUND ORDER MODAL */}
+      {refundingOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-slate-950/55 backdrop-blur-[2px]"
+            onClick={() => !busyId && setRefundingOrder(null)}
+          />
+          <div className="relative z-10 w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4">
+            <h2 className="text-lg font-bold text-slate-950">
+              Refund {refundingOrder.order_number}?
+            </h2>
+            <p className="text-xs text-slate-600">
+              Marks payment and order as <code>refunded</code>, voids eligible seller earnings, and restores stock once (skipped automatically if already restored during cancellation).
+            </p>
+            <Input
+              label="Refund reason (optional)"
+              placeholder="e.g. Damaged item, return received, Razorpay refund processed"
+              value={refundReason}
+              onChange={(e) => setRefundReason(e.target.value)}
+            />
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="outline"
+                disabled={Boolean(busyId)}
+                onClick={() => setRefundingOrder(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                disabled={Boolean(busyId)}
+                onClick={handleRefundOrder}
+              >
+                {busyId === refundingOrder.id && (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                )}
+                Confirm Refund
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ARCHIVE ORDER MODAL */}
+      {archivingOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-slate-950/55 backdrop-blur-[2px]"
+            onClick={() => !busyId && setArchivingOrder(null)}
+          />
+          <div className="relative z-10 w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4">
+            <h2 className="text-lg font-bold text-slate-950">
+              Archive {archivingOrder.order_number}?
+            </h2>
+            <p className="text-xs text-slate-600">
+              Moves this order to the Archived view while permanently preserving its items, payment ledger, and payout history.
+            </p>
+            <Input
+              label="Archive note (optional)"
+              placeholder="e.g. Completed historical order, reconciled"
+              value={archiveReason}
+              onChange={(e) => setArchiveReason(e.target.value)}
+            />
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="outline"
+                disabled={Boolean(busyId)}
+                onClick={() => setArchivingOrder(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                disabled={Boolean(busyId)}
+                onClick={handleArchiveOrder}
+              >
+                {busyId === archivingOrder.id && (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                )}
+                Archive Order
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* DELETE ORDER MODAL */}
       {deletingOrder && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -1201,10 +1535,10 @@ export function AdminDashboardClient({
           />
           <div className="relative z-10 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4">
             <h2 className="text-lg font-bold text-slate-950">
-              Permanently delete order?
+              Delete unpaid order?
             </h2>
             <p className="text-xs text-slate-600">
-              This removes <strong>{deletingOrder.order_number}</strong> and its items/payment logs permanently (restores stock if not already cancelled).
+              Only unpaid, non-settled orders can be deleted. Removes <strong>{deletingOrder.order_number}</strong> permanently and restores stock if not already restored.
             </p>
             <div className="flex justify-end gap-2">
               <Button

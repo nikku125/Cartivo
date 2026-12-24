@@ -56,6 +56,151 @@ create trigger on_auth_user_created
   for each row execute function private.handle_new_user();
 
 -- =========================================================
+-- 1B. HARD DEFENSE-IN-DEPTH INTEGRITY TRIGGERS
+--     1. Seller payout verification auto-reset on INSERT/UPDATE
+--     2. Financial record deletion protection (orders, payments, payouts)
+-- =========================================================
+create or replace function private.enforce_payout_method_verification()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if tg_op = 'INSERT' then
+    -- New payout methods ALWAYS start unverified; sellers can never bypass verification.
+    new.is_verified := false;
+    new.verified_at := null;
+    new.verified_by := null;
+    new.razorpay_fund_account_id := null;
+    return new;
+  end if;
+
+  if tg_op = 'UPDATE' then
+    -- Reset verification & stale fund account whenever destination details change.
+    if (
+      new.method_type is distinct from old.method_type or
+      new.upi_id is distinct from old.upi_id or
+      new.account_holder_name is distinct from old.account_holder_name or
+      new.bank_name is distinct from old.bank_name or
+      new.account_number_last4 is distinct from old.account_number_last4 or
+      new.account_number_encrypted is distinct from old.account_number_encrypted or
+      new.ifsc_code is distinct from old.ifsc_code
+    ) then
+      new.is_verified := false;
+      new.verified_at := null;
+      new.verified_by := null;
+      new.razorpay_fund_account_id := null;
+    end if;
+    return new;
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke execute on function private.enforce_payout_method_verification() from public, anon, authenticated;
+
+drop trigger if exists trg_seller_payment_methods_verify_guard on public.seller_payment_methods;
+create trigger trg_seller_payment_methods_verify_guard
+  before insert or update on public.seller_payment_methods
+  for each row execute function private.enforce_payout_method_verification();
+
+create or replace function private.prevent_financial_order_delete()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if old.payment_status in ('paid', 'cod_collected', 'refund_pending', 'refunded') then
+    raise exception 'Cannot delete order % with payment status %. Archive it instead to preserve financial history.',
+      old.order_number, old.payment_status
+      using errcode = 'P0001';
+  end if;
+
+  if exists (
+    select 1
+    from public.payments p
+    where p.order_id = old.id
+      and p.status in ('authorized', 'captured', 'refund_pending', 'refunded')
+  ) then
+    raise exception 'Cannot delete order % because it has settled or refunded payment records. Archive it instead.',
+      old.order_number
+      using errcode = 'P0001';
+  end if;
+
+  if exists (
+    select 1
+    from public.order_items oi
+    where oi.order_id = old.id
+      and (oi.earnings_status = 'paid_out' or oi.payout_id is not null)
+  ) then
+    raise exception 'Cannot delete order % because seller earnings have already been linked to a payout. Archive it instead.',
+      old.order_number
+      using errcode = 'P0001';
+  end if;
+
+  return old;
+end;
+$$;
+
+revoke execute on function private.prevent_financial_order_delete() from public, anon, authenticated;
+
+drop trigger if exists trg_orders_prevent_financial_delete on public.orders;
+create trigger trg_orders_prevent_financial_delete
+  before delete on public.orders
+  for each row execute function private.prevent_financial_order_delete();
+
+create or replace function private.prevent_financial_payment_delete()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if old.status in ('authorized', 'captured', 'refund_pending', 'refunded') then
+    raise exception 'Cannot delete payment record with status %. Financial transaction history must be preserved.',
+      old.status
+      using errcode = 'P0001';
+  end if;
+  return old;
+end;
+$$;
+
+revoke execute on function private.prevent_financial_payment_delete() from public, anon, authenticated;
+
+drop trigger if exists trg_payments_prevent_financial_delete on public.payments;
+create trigger trg_payments_prevent_financial_delete
+  before delete on public.payments
+  for each row execute function private.prevent_financial_payment_delete();
+
+create or replace function private.prevent_completed_payout_delete()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if old.status in ('processing', 'completed')
+     or nullif(trim(coalesce(old.utr_number, '')), '') is not null
+     or nullif(trim(coalesce(old.razorpay_payout_id, '')), '') is not null then
+    raise exception 'Cannot delete payout % in status %. Payout transaction history must be preserved.',
+      old.payout_number, old.status
+      using errcode = 'P0001';
+  end if;
+  return old;
+end;
+$$;
+
+revoke execute on function private.prevent_completed_payout_delete() from public, anon, authenticated;
+
+drop trigger if exists trg_seller_payouts_prevent_delete on public.seller_payouts;
+create trigger trg_seller_payouts_prevent_delete
+  before delete on public.seller_payouts
+  for each row execute function private.prevent_completed_payout_delete();
+
+-- =========================================================
 -- 2. PUBLIC STOREFRONT DIRECTORY (non-sensitive fields only)
 -- =========================================================
 create or replace function public.get_public_sellers()
@@ -383,22 +528,30 @@ begin
   v_reason_text := nullif(trim(coalesce(p_reason, '')), '');
 
   for v_item in
-    select oi.product_id, oi.quantity
+    select oi.id, oi.product_id, oi.quantity
     from public.order_items oi
-    where oi.order_id = v_order.id and oi.product_id is not null
-    order by oi.product_id
+    where oi.order_id = v_order.id
+      and oi.stock_restored_at is null
+    order by oi.product_id nulls last, oi.id
   loop
-    update public.products
-      set stock_quantity = stock_quantity + v_item.quantity
-    where id = v_item.product_id;
+    if v_item.product_id is not null then
+      update public.products
+        set stock_quantity = stock_quantity + v_item.quantity
+      where id = v_item.product_id;
+    end if;
+
+    update public.order_items
+      set stock_restored_at = now()
+    where id = v_item.id;
   end loop;
 
   update public.order_items
-    set fulfillment_status = 'cancelled', earnings_status = 'void'
+    set fulfillment_status = 'cancelled',
+        earnings_status = 'void'
   where order_id = v_order.id;
 
   v_next_payment_status := case
-    when v_order.payment_status in ('paid', 'cod_collected') then 'refund_pending'
+    when v_order.payment_status in ('paid', 'cod_collected', 'refund_pending') then 'refund_pending'
     else 'cancelled'
   end;
 
@@ -431,6 +584,143 @@ $$;
 
 revoke all on function public.cancel_order(uuid, text) from public, anon;
 grant execute on function public.cancel_order(uuid, text) to authenticated;
+
+create or replace function public.seller_update_order_item_status(
+  p_order_item_id uuid,
+  p_next_status text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_seller_id uuid;
+  v_next text;
+  v_item record;
+  v_order record;
+  v_total_items integer;
+  v_delivered_items integer;
+  v_shipped_or_done integer;
+  v_next_order_status text;
+begin
+  v_seller_id := (select auth.uid());
+  if v_seller_id is null or not (select private.is_seller()) then
+    raise exception 'Seller access required.' using errcode = '42501';
+  end if;
+
+  v_next := lower(trim(coalesce(p_next_status, '')));
+  if v_next in ('cancelled', 'refunded') then
+    raise exception 'Sellers cannot directly cancel or refund orders. Please escalate to Cartivo Admin.'
+      using errcode = '42501';
+  end if;
+
+  if v_next not in ('processing', 'shipped', 'delivered') then
+    raise exception 'Invalid fulfillment status transition target: %.', coalesce(p_next_status, 'null')
+      using errcode = '22023';
+  end if;
+
+  select oi.id, oi.order_id, oi.seller_id, oi.fulfillment_status
+    into v_item
+  from public.order_items oi
+  where oi.id = p_order_item_id
+    and oi.seller_id = v_seller_id
+  for update;
+
+  if not found then
+    raise exception 'Order item not found.' using errcode = 'P0002';
+  end if;
+
+  select o.id, o.status, o.payment_method, o.payment_status, o.archived_at
+    into v_order
+  from public.orders o
+  where o.id = v_item.order_id
+  for update;
+
+  if not found then
+    raise exception 'Parent order not found.' using errcode = 'P0002';
+  end if;
+
+  if v_order.archived_at is not null then
+    raise exception 'Archived orders cannot be modified.' using errcode = 'P0001';
+  end if;
+
+  if v_order.status in ('cancelled', 'refunded') then
+    raise exception 'Cannot update fulfillment status on a % order.', v_order.status
+      using errcode = 'P0001';
+  end if;
+
+  if v_item.fulfillment_status = v_next then
+    return jsonb_build_object(
+      'id', v_item.id,
+      'order_id', v_item.order_id,
+      'fulfillment_status', v_item.fulfillment_status,
+      'order_status', v_order.status,
+      'duplicate', true
+    );
+  end if;
+
+  if v_item.fulfillment_status in ('delivered', 'cancelled', 'refunded') then
+    raise exception 'Order item in terminal status % cannot be changed.', v_item.fulfillment_status
+      using errcode = 'P0001';
+  end if;
+
+  -- Require verified payment before fulfilling online UPI orders
+  if v_order.payment_method = 'upi' and v_order.payment_status <> 'paid' then
+    raise exception 'Online UPI payment must be verified before fulfilling this order.'
+      using errcode = 'P0001';
+  end if;
+
+  -- Enforce forward-only fulfillment transitions
+  if not (
+    (v_item.fulfillment_status = 'pending' and v_next in ('processing', 'shipped')) or
+    (v_item.fulfillment_status = 'processing' and v_next in ('shipped', 'delivered')) or
+    (v_item.fulfillment_status = 'shipped' and v_next = 'delivered')
+  ) then
+    raise exception 'Invalid status transition from % to %.', v_item.fulfillment_status, v_next
+      using errcode = 'P0001';
+  end if;
+
+  update public.order_items
+    set fulfillment_status = v_next
+  where id = v_item.id;
+
+  select
+    count(*) filter (where fulfillment_status not in ('cancelled', 'refunded')),
+    count(*) filter (where fulfillment_status = 'delivered'),
+    count(*) filter (where fulfillment_status in ('shipped', 'delivered'))
+    into v_total_items, v_delivered_items, v_shipped_or_done
+  from public.order_items
+  where order_id = v_order.id;
+
+  if v_total_items > 0 then
+    if v_delivered_items = v_total_items then
+      v_next_order_status := 'delivered';
+    elsif v_shipped_or_done = v_total_items then
+      v_next_order_status := 'shipped';
+    else
+      v_next_order_status := 'processing';
+    end if;
+
+    update public.orders
+      set status = v_next_order_status
+    where id = v_order.id;
+  else
+    v_next_order_status := v_order.status;
+  end if;
+
+  return jsonb_build_object(
+    'id', v_item.id,
+    'order_id', v_item.order_id,
+    'fulfillment_status', v_next,
+    'order_status', v_next_order_status,
+    'duplicate', false
+  );
+end;
+$$;
+
+revoke all on function public.seller_update_order_item_status(uuid, text) from public, anon;
+grant execute on function public.seller_update_order_item_status(uuid, text) to authenticated;
 
 -- =========================================================
 -- 4. SELLER EARNINGS & PAYOUT REQUEST RPCs
@@ -564,6 +854,11 @@ begin
     raise exception 'Selected payout method not found or inactive.' using errcode = 'P0002';
   end if;
 
+  if not v_method.is_verified then
+    raise exception 'This payout method must be verified by an admin before requesting a payout. If you recently edited your UPI or bank details, reverification is required.'
+      using errcode = 'P0001';
+  end if;
+
   select coalesce(sum(oi.seller_earnings), 0) into v_total_earnings
   from public.order_items oi
   where oi.seller_id = v_seller_id and oi.earnings_status in ('eligible', 'paid_out');
@@ -694,6 +989,7 @@ declare v_order record;
 begin
   select o.* into v_order from public.orders o where o.id = p_order_id and o.payment_method = 'cod' for update;
   if not found then raise exception 'COD order not found.' using errcode = 'P0002'; end if;
+  if v_order.archived_at is not null then raise exception 'Archived orders cannot collect COD.' using errcode = 'P0001'; end if;
   if v_order.status in ('cancelled', 'refunded') then raise exception 'Cannot collect COD on a % order.', v_order.status using errcode = 'P0001'; end if;
   if v_order.payment_status = 'cod_collected' then return jsonb_build_object('order_id', v_order.id, 'payment_status', 'cod_collected', 'duplicate', true); end if;
   update public.orders set payment_status = 'cod_collected', cod_collected_at = now(), paid_at = now() where id = v_order.id;
@@ -709,13 +1005,19 @@ create or replace function public.update_seller_payout_status(
   p_razorpay_payout_id text default null, p_failure_reason text default null, p_verified_by text default 'admin'
 )
 returns jsonb language plpgsql security definer set search_path = '' as $$
-declare v_payout record; v_status text; v_utr text; v_rzp text;
+declare v_payout record; v_status text; v_utr text; v_rzp text; v_method record;
 begin
   v_status := lower(trim(coalesce(p_next_status, '')));
   if v_status not in ('processing', 'completed', 'failed', 'cancelled') then raise exception 'Invalid payout status.' using errcode = '22023'; end if;
   select * into v_payout from public.seller_payouts where id = p_payout_id for update;
   if not found then raise exception 'Payout record not found.' using errcode = 'P0002'; end if;
   if v_payout.status in ('completed', 'failed', 'cancelled') then raise exception 'Payout already finalized (%).', v_payout.status using errcode = 'P0001'; end if;
+  if v_status in ('processing', 'completed') and v_payout.payment_method_id is not null then
+    select is_verified, is_active into v_method from public.seller_payment_methods where id = v_payout.payment_method_id;
+    if found and (not v_method.is_active or not v_method.is_verified) then
+      raise exception 'Destination payout method is unverified or inactive. Reverify before processing this payout.' using errcode = 'P0001';
+    end if;
+  end if;
   v_utr := nullif(trim(coalesce(p_utr_number, '')), '');
   v_rzp := nullif(trim(coalesce(p_razorpay_payout_id, '')), '');
   if v_status = 'completed' and v_utr is null and v_rzp is null then raise exception 'UTR number or Razorpay payout ID required.' using errcode = '22023'; end if;
@@ -742,18 +1044,90 @@ begin
   select * into v_order from public.orders where id = p_order_id for update;
   if not found then raise exception 'Order not found.' using errcode = 'P0002'; end if;
   if v_order.status in ('cancelled', 'refunded') then raise exception 'Order is already %.', v_order.status using errcode = 'P0001'; end if;
+  if exists (select 1 from public.order_items oi where oi.order_id = v_order.id and (oi.earnings_status = 'paid_out' or oi.payout_id is not null)) then
+    raise exception 'Cannot cancel an order whose seller earnings have already been paid out.' using errcode = 'P0001';
+  end if;
   v_reason := nullif(trim(coalesce(p_reason, '')), '');
-  for v_item in select oi.product_id, oi.quantity from public.order_items oi where oi.order_id = v_order.id and oi.product_id is not null order by oi.product_id loop
-    update public.products set stock_quantity = stock_quantity + v_item.quantity where id = v_item.product_id;
+  for v_item in
+    select oi.id, oi.product_id, oi.quantity
+    from public.order_items oi
+    where oi.order_id = v_order.id and oi.stock_restored_at is null
+    order by oi.product_id nulls last, oi.id
+  loop
+    if v_item.product_id is not null then
+      update public.products set stock_quantity = stock_quantity + v_item.quantity where id = v_item.product_id;
+    end if;
+    update public.order_items set stock_restored_at = now() where id = v_item.id;
   end loop;
   update public.order_items set fulfillment_status = 'cancelled', earnings_status = 'void' where order_id = v_order.id;
-  v_next_payment_status := case when v_order.payment_status in ('paid', 'cod_collected') then 'refund_pending' else 'cancelled' end;
+  v_next_payment_status := case when v_order.payment_status in ('paid', 'cod_collected', 'refund_pending') then 'refund_pending' else 'cancelled' end;
   update public.payments set status = case when status = 'captured' then 'refund_pending' when status in ('created', 'pending', 'authorized') then 'cancelled' else status end where order_id = v_order.id;
   update public.orders set status = 'cancelled', payment_status = v_next_payment_status, notes = case when v_reason is not null then coalesce(notes || E'\n', '') || 'Cancelled by admin: ' || v_reason else coalesce(notes || E'\n', '') || 'Cancelled by admin' end where id = v_order.id;
   return jsonb_build_object('id', v_order.id, 'order_number', v_order.order_number, 'status', 'cancelled', 'payment_status', v_next_payment_status);
 end; $$;
 revoke all on function public.admin_cancel_order(uuid, text) from public, anon;
 grant execute on function public.admin_cancel_order(uuid, text) to authenticated;
+
+create or replace function public.admin_refund_order(p_order_id uuid, p_reason text default null)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v_order record; v_item record; v_reason text;
+begin
+  if not (select private.is_admin()) then raise exception 'Admin access required.' using errcode = '42501'; end if;
+  select * into v_order from public.orders where id = p_order_id for update;
+  if not found then raise exception 'Order not found.' using errcode = 'P0002'; end if;
+  if v_order.status = 'refunded' or v_order.payment_status = 'refunded' then
+    raise exception 'Order % has already been refunded.', v_order.order_number using errcode = 'P0001';
+  end if;
+  if v_order.payment_status not in ('paid', 'cod_collected', 'refund_pending') then
+    raise exception 'Only paid or refund-pending orders can be refunded (current payment status: %). Use Cancel for unpaid orders.', v_order.payment_status using errcode = 'P0001';
+  end if;
+  if exists (select 1 from public.order_items oi where oi.order_id = v_order.id and (oi.earnings_status = 'paid_out' or oi.payout_id is not null)) then
+    raise exception 'Cannot refund order % because seller earnings have already been paid out.', v_order.order_number using errcode = 'P0001';
+  end if;
+  v_reason := nullif(trim(coalesce(p_reason, '')), '');
+  for v_item in
+    select oi.id, oi.product_id, oi.quantity
+    from public.order_items oi
+    where oi.order_id = v_order.id and oi.stock_restored_at is null
+    order by oi.product_id nulls last, oi.id
+  loop
+    if v_item.product_id is not null then
+      update public.products set stock_quantity = stock_quantity + v_item.quantity where id = v_item.product_id;
+    end if;
+    update public.order_items set stock_restored_at = now() where id = v_item.id;
+  end loop;
+  update public.order_items set fulfillment_status = 'refunded', earnings_status = 'void' where order_id = v_order.id;
+  update public.payments set status = 'refunded' where order_id = v_order.id and status in ('captured', 'refund_pending');
+  update public.orders
+    set status = 'refunded',
+        payment_status = 'refunded',
+        notes = case when v_reason is not null then coalesce(notes || E'\n', '') || 'Refunded by admin: ' || v_reason else coalesce(notes || E'\n', '') || 'Refunded by admin' end
+  where id = v_order.id;
+  return jsonb_build_object('id', v_order.id, 'order_number', v_order.order_number, 'status', 'refunded', 'payment_status', 'refunded');
+end; $$;
+revoke all on function public.admin_refund_order(uuid, text) from public, anon;
+grant execute on function public.admin_refund_order(uuid, text) to authenticated;
+
+create or replace function public.admin_archive_order(p_order_id uuid, p_reason text default null)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v_order record; v_reason text;
+begin
+  if not (select private.is_admin()) then raise exception 'Admin access required.' using errcode = '42501'; end if;
+  select * into v_order from public.orders where id = p_order_id for update;
+  if not found then raise exception 'Order not found.' using errcode = 'P0002'; end if;
+  if v_order.archived_at is not null then
+    return jsonb_build_object('id', v_order.id, 'order_number', v_order.order_number, 'archived_at', v_order.archived_at, 'duplicate', true);
+  end if;
+  v_reason := coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Archived by admin');
+  update public.orders
+    set archived_at = now(),
+        archived_by = (select auth.uid()),
+        archive_reason = v_reason
+  where id = v_order.id;
+  return jsonb_build_object('id', v_order.id, 'order_number', v_order.order_number, 'archived', true, 'duplicate', false);
+end; $$;
+revoke all on function public.admin_archive_order(uuid, text) from public, anon;
+grant execute on function public.admin_archive_order(uuid, text) to authenticated;
 
 create or replace function public.admin_delete_order(p_order_id uuid)
 returns jsonb language plpgsql security definer set search_path = '' as $$
@@ -762,9 +1136,29 @@ begin
   if not (select private.is_admin()) then raise exception 'Admin access required.' using errcode = '42501'; end if;
   select * into v_order from public.orders where id = p_order_id for update;
   if not found then raise exception 'Order not found.' using errcode = 'P0002'; end if;
+  if v_order.payment_status in ('paid', 'cod_collected', 'refund_pending', 'refunded') then
+    raise exception 'Cannot delete order % with payment status %. Archive it instead to preserve financial history.', v_order.order_number, v_order.payment_status using errcode = 'P0001';
+  end if;
+  if v_order.status in ('shipped', 'delivered', 'refunded') then
+    raise exception 'Cannot delete order % in status %. Archive it instead.', v_order.order_number, v_order.status using errcode = 'P0001';
+  end if;
+  if exists (select 1 from public.payments p where p.order_id = v_order.id and p.status in ('authorized', 'captured', 'refund_pending', 'refunded')) then
+    raise exception 'Cannot delete order % because it has settled or refunded payment records. Archive it instead.', v_order.order_number using errcode = 'P0001';
+  end if;
+  if exists (select 1 from public.order_items oi where oi.order_id = v_order.id and (oi.earnings_status = 'paid_out' or oi.payout_id is not null)) then
+    raise exception 'Cannot delete order % because seller earnings are linked to a payout. Archive it instead.', v_order.order_number using errcode = 'P0001';
+  end if;
   if v_order.status not in ('cancelled', 'refunded') then
-    for v_item in select oi.product_id, oi.quantity from public.order_items oi where oi.order_id = v_order.id and oi.product_id is not null order by oi.product_id loop
-      update public.products set stock_quantity = stock_quantity + v_item.quantity where id = v_item.product_id;
+    for v_item in
+      select oi.id, oi.product_id, oi.quantity
+      from public.order_items oi
+      where oi.order_id = v_order.id and oi.stock_restored_at is null
+      order by oi.product_id nulls last, oi.id
+    loop
+      if v_item.product_id is not null then
+        update public.products set stock_quantity = stock_quantity + v_item.quantity where id = v_item.product_id;
+      end if;
+      update public.order_items set stock_restored_at = now() where id = v_item.id;
     end loop;
   end if;
   delete from public.payments where order_id = v_order.id;
@@ -820,6 +1214,7 @@ begin
   select email into v_admin_email from public.profiles where id = (select auth.uid());
   select * into v_order from public.orders where id = p_order_id and payment_method = 'cod' for update;
   if not found then raise exception 'COD order not found.' using errcode = 'P0002'; end if;
+  if v_order.archived_at is not null then raise exception 'Archived orders cannot collect COD.' using errcode = 'P0001'; end if;
   if v_order.status in ('cancelled', 'refunded') then raise exception 'Cannot collect COD on a % order.', v_order.status using errcode = 'P0001'; end if;
   if v_order.payment_status = 'cod_collected' then return jsonb_build_object('order_id', v_order.id, 'payment_status', 'cod_collected', 'duplicate', true); end if;
   update public.orders set payment_status = 'cod_collected', cod_collected_at = now(), paid_at = now() where id = v_order.id;
@@ -830,11 +1225,31 @@ end; $$;
 revoke all on function public.admin_mark_cod_collected(uuid) from public, anon;
 grant execute on function public.admin_mark_cod_collected(uuid) to authenticated;
 
+create or replace function public.admin_verify_seller_payout_method(
+  p_method_id uuid, p_verified boolean
+)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v_admin_email text; v_id uuid;
+begin
+  if not (select private.is_admin()) then raise exception 'Admin access required.' using errcode = '42501'; end if;
+  select email into v_admin_email from public.profiles where id = (select auth.uid());
+  update public.seller_payment_methods
+    set is_verified = p_verified,
+        verified_at = case when p_verified then now() else null end,
+        verified_by = case when p_verified then coalesce(v_admin_email, 'admin') else null end
+  where id = p_method_id and is_active = true
+  returning id into v_id;
+  if not found then raise exception 'Active seller payout method not found.' using errcode = 'P0002'; end if;
+  return jsonb_build_object('id', v_id, 'is_verified', p_verified);
+end; $$;
+revoke all on function public.admin_verify_seller_payout_method(uuid, boolean) from public, anon;
+grant execute on function public.admin_verify_seller_payout_method(uuid, boolean) to authenticated;
+
 create or replace function public.admin_update_payout_status(
   p_payout_id uuid, p_next_status text, p_utr_number text default null, p_failure_reason text default null
 )
 returns jsonb language plpgsql security definer set search_path = '' as $$
-declare v_admin_email text; v_payout record; v_status text; v_utr text;
+declare v_admin_email text; v_payout record; v_status text; v_utr text; v_method record;
 begin
   if not (select private.is_admin()) then raise exception 'Admin access required.' using errcode = '42501'; end if;
   select email into v_admin_email from public.profiles where id = (select auth.uid());
@@ -843,6 +1258,12 @@ begin
   select * into v_payout from public.seller_payouts where id = p_payout_id for update;
   if not found then raise exception 'Payout not found.' using errcode = 'P0002'; end if;
   if v_payout.status in ('completed', 'failed', 'cancelled') then raise exception 'Payout already finalized (%).', v_payout.status using errcode = 'P0001'; end if;
+  if v_status in ('processing', 'completed') and v_payout.payment_method_id is not null then
+    select is_verified, is_active into v_method from public.seller_payment_methods where id = v_payout.payment_method_id;
+    if found and (not v_method.is_active or not v_method.is_verified) then
+      raise exception 'Destination payout method is unverified or inactive. Reverify before processing this payout.' using errcode = 'P0001';
+    end if;
+  end if;
   v_utr := nullif(trim(coalesce(p_utr_number, '')), '');
   if v_status = 'completed' and v_utr is null and nullif(trim(coalesce(v_payout.razorpay_payout_id, '')), '') is null then raise exception 'UTR number required.' using errcode = '22023'; end if;
   update public.seller_payouts
