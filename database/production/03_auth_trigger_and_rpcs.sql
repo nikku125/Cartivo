@@ -55,6 +55,39 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function private.handle_new_user();
 
+create or replace function private.payout_snapshot_matches_method(
+  p_snapshot jsonb,
+  p_method_type text,
+  p_upi_id text,
+  p_account_holder_name text,
+  p_bank_name text,
+  p_account_number_last4 text,
+  p_ifsc_code text
+)
+returns boolean
+language sql
+immutable
+set search_path = ''
+as $$
+  select case
+    when coalesce(p_snapshot ->> 'method_type', '') = 'upi' then
+      p_method_type = 'upi'
+      and lower(coalesce(p_upi_id, '')) = lower(coalesce(p_snapshot ->> 'upi_id', ''))
+      and nullif(trim(coalesce(p_snapshot ->> 'upi_id', '')), '') is not null
+    when coalesce(p_snapshot ->> 'method_type', '') = 'bank_account' then
+      p_method_type = 'bank_account'
+      and coalesce(p_account_holder_name, '') = coalesce(p_snapshot ->> 'account_holder_name', '')
+      and coalesce(p_bank_name, '') = coalesce(p_snapshot ->> 'bank_name', '')
+      and coalesce(p_account_number_last4, '') = coalesce(p_snapshot ->> 'account_number_last4', '')
+      and upper(coalesce(p_ifsc_code, '')) = upper(coalesce(p_snapshot ->> 'ifsc_code', ''))
+      and nullif(trim(coalesce(p_snapshot ->> 'account_number_last4', '')), '') is not null
+    else false
+  end;
+$$;
+
+revoke all on function private.payout_snapshot_matches_method(jsonb, text, text, text, text, text, text)
+  from public, anon, authenticated;
+
 -- =========================================================
 -- 1B. HARD DEFENSE-IN-DEPTH INTEGRITY TRIGGERS
 --     1. Seller payout verification auto-reset on INSERT/UPDATE
@@ -1013,9 +1046,26 @@ begin
   if not found then raise exception 'Payout record not found.' using errcode = 'P0002'; end if;
   if v_payout.status in ('completed', 'failed', 'cancelled') then raise exception 'Payout already finalized (%).', v_payout.status using errcode = 'P0001'; end if;
   if v_status in ('processing', 'completed') and v_payout.payment_method_id is not null then
-    select is_verified, is_active into v_method from public.seller_payment_methods where id = v_payout.payment_method_id;
-    if found and (not v_method.is_active or not v_method.is_verified) then
-      raise exception 'Destination payout method is unverified or inactive. Reverify before processing this payout.' using errcode = 'P0001';
+    select method_type, upi_id, account_holder_name, bank_name, account_number_last4, ifsc_code, is_verified, is_active
+      into v_method
+    from public.seller_payment_methods
+    where id = v_payout.payment_method_id;
+
+    if not found or not v_method.is_active or not v_method.is_verified then
+      raise exception 'Destination payout method is unverified, inactive, or missing. Reverify before processing this payout.' using errcode = 'P0001';
+    end if;
+
+    if not private.payout_snapshot_matches_method(
+      v_payout.destination_snapshot,
+      v_method.method_type,
+      v_method.upi_id,
+      v_method.account_holder_name,
+      v_method.bank_name,
+      v_method.account_number_last4,
+      v_method.ifsc_code
+    ) then
+      raise exception 'Payout destination changed after this payout was requested. Fail/cancel this payout and submit a new request against the reverified destination.'
+        using errcode = 'P0001';
     end if;
   end if;
   v_utr := nullif(trim(coalesce(p_utr_number, '')), '');
@@ -1068,11 +1118,99 @@ end; $$;
 revoke all on function public.admin_cancel_order(uuid, text) from public, anon;
 grant execute on function public.admin_cancel_order(uuid, text) to authenticated;
 
+create or replace function public.mark_razorpay_refund_confirmed(
+  p_razorpay_payment_id text,
+  p_razorpay_refund_id text,
+  p_refund_amount_minor bigint default null,
+  p_event_id text default null,
+  p_metadata jsonb default '{}'::jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_payment record;
+  v_order record;
+  v_refund_id text;
+begin
+  v_refund_id := nullif(trim(coalesce(p_razorpay_refund_id, '')), '');
+  if v_refund_id is null or v_refund_id not like 'rfnd_%' then
+    raise exception 'A valid Razorpay refund ID (rfnd_...) is required to confirm a Razorpay refund.'
+      using errcode = '22023';
+  end if;
+
+  select p.* into v_payment
+  from public.payments p
+  where p.razorpay_payment_id = p_razorpay_payment_id
+    and p.provider = 'razorpay'
+  for update;
+
+  if not found then
+    raise exception 'Razorpay payment record not found for %.', p_razorpay_payment_id
+      using errcode = 'P0002';
+  end if;
+
+  if v_payment.status = 'refunded' or (v_payment.metadata ->> 'razorpay_refund_id') = v_refund_id then
+    return jsonb_build_object(
+      'order_id', v_payment.order_id,
+      'payment_id', v_payment.id,
+      'razorpay_refund_id', coalesce(v_payment.metadata ->> 'razorpay_refund_id', v_refund_id),
+      'status', 'refunded',
+      'duplicate', true
+    );
+  end if;
+
+  if p_refund_amount_minor is not null and p_refund_amount_minor <= 0 then
+    raise exception 'Refund amount must be positive.' using errcode = '22023';
+  end if;
+
+  select o.* into v_order from public.orders o where o.id = v_payment.order_id for update;
+
+  update public.payments
+    set status = 'refunded',
+        razorpay_event_id = coalesce(nullif(trim(coalesce(p_event_id, '')), ''), razorpay_event_id),
+        metadata = coalesce(metadata, '{}'::jsonb)
+          || coalesce(p_metadata, '{}'::jsonb)
+          || jsonb_build_object(
+            'refund_type', 'razorpay_confirmed',
+            'razorpay_refund_id', v_refund_id,
+            'refund_confirmed_at', now(),
+            'refund_amount_minor', coalesce(p_refund_amount_minor, v_payment.amount_minor)
+          )
+  where id = v_payment.id;
+
+  update public.orders
+    set status = 'refunded',
+        payment_status = 'refunded',
+        notes = coalesce(notes || E'\n', '') || 'Razorpay refund confirmed: ' || v_refund_id
+  where id = v_order.id;
+
+  update public.order_items
+    set fulfillment_status = 'refunded',
+        earnings_status = case when earnings_status = 'paid_out' then 'paid_out' else 'void' end
+  where order_id = v_order.id;
+
+  return jsonb_build_object(
+    'order_id', v_order.id,
+    'order_number', v_order.order_number,
+    'payment_id', v_payment.id,
+    'razorpay_refund_id', v_refund_id,
+    'status', 'refunded',
+    'duplicate', false
+  );
+end;
+$$;
+revoke all on function public.mark_razorpay_refund_confirmed(text, text, bigint, text, jsonb) from public, anon, authenticated;
+grant execute on function public.mark_razorpay_refund_confirmed(text, text, bigint, text, jsonb) to service_role;
+
 create or replace function public.admin_refund_order(p_order_id uuid, p_reason text default null)
 returns jsonb language plpgsql security definer set search_path = '' as $$
-declare v_order record; v_item record; v_reason text;
+declare v_admin_email text; v_order record; v_item record; v_reason text; v_refund_type text;
 begin
   if not (select private.is_admin()) then raise exception 'Admin access required.' using errcode = '42501'; end if;
+  select email into v_admin_email from public.profiles where id = (select auth.uid());
   select * into v_order from public.orders where id = p_order_id for update;
   if not found then raise exception 'Order not found.' using errcode = 'P0002'; end if;
   if v_order.status = 'refunded' or v_order.payment_status = 'refunded' then
@@ -1081,10 +1219,18 @@ begin
   if v_order.payment_status not in ('paid', 'cod_collected', 'refund_pending') then
     raise exception 'Only paid or refund-pending orders can be refunded (current payment status: %). Use Cancel for unpaid orders.', v_order.payment_status using errcode = 'P0001';
   end if;
+  if v_order.payment_status = 'refund_pending' and exists (
+    select 1 from public.payments p
+    where p.order_id = v_order.id
+      and p.metadata ? 'refund_requested_at'
+  ) then
+    raise exception 'A refund is already pending confirmation for order %.', v_order.order_number using errcode = 'P0001';
+  end if;
   if exists (select 1 from public.order_items oi where oi.order_id = v_order.id and (oi.earnings_status = 'paid_out' or oi.payout_id is not null)) then
     raise exception 'Cannot refund order % because seller earnings have already been paid out.', v_order.order_number using errcode = 'P0001';
   end if;
   v_reason := nullif(trim(coalesce(p_reason, '')), '');
+  v_refund_type := case when v_order.payment_method = 'cod' then 'cod_manual_pending' else 'razorpay_pending' end;
   for v_item in
     select oi.id, oi.product_id, oi.quantity
     from public.order_items oi
@@ -1097,16 +1243,93 @@ begin
     update public.order_items set stock_restored_at = now() where id = v_item.id;
   end loop;
   update public.order_items set fulfillment_status = 'refunded', earnings_status = 'void' where order_id = v_order.id;
-  update public.payments set status = 'refunded' where order_id = v_order.id and status in ('captured', 'refund_pending');
+  update public.payments
+    set status = 'refund_pending',
+        metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object(
+          'refund_type', v_refund_type,
+          'refund_requested_at', now(),
+          'refund_requested_by', coalesce(v_admin_email, 'admin'),
+          'refund_reason', v_reason
+        )
+  where order_id = v_order.id and status in ('captured', 'refund_pending');
   update public.orders
     set status = 'refunded',
-        payment_status = 'refunded',
-        notes = case when v_reason is not null then coalesce(notes || E'\n', '') || 'Refunded by admin: ' || v_reason else coalesce(notes || E'\n', '') || 'Refunded by admin' end
+        payment_status = 'refund_pending',
+        notes = coalesce(notes || E'\n', '')
+          || case
+            when v_order.payment_method = 'cod' then 'Manual COD refund pending'
+            else 'Razorpay refund pending confirmation'
+          end
+          || case when v_reason is not null then ': ' || v_reason else '' end
   where id = v_order.id;
-  return jsonb_build_object('id', v_order.id, 'order_number', v_order.order_number, 'status', 'refunded', 'payment_status', 'refunded');
+  return jsonb_build_object(
+    'id', v_order.id,
+    'order_number', v_order.order_number,
+    'status', 'refunded',
+    'payment_status', 'refund_pending',
+    'refund_type', v_refund_type
+  );
 end; $$;
 revoke all on function public.admin_refund_order(uuid, text) from public, anon;
 grant execute on function public.admin_refund_order(uuid, text) to authenticated;
+
+create or replace function public.admin_confirm_cod_refund(
+  p_order_id uuid,
+  p_refund_reference text,
+  p_reason text default null
+)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v_admin_email text; v_order record; v_ref text; v_reason text;
+begin
+  if not (select private.is_admin()) then raise exception 'Admin access required.' using errcode = '42501'; end if;
+  v_ref := nullif(trim(coalesce(p_refund_reference, '')), '');
+  if v_ref is null then
+    raise exception 'A manual refund reference (receipt, bank UTR, or UPI ref) is required to confirm a COD refund.' using errcode = '22023';
+  end if;
+  select email into v_admin_email from public.profiles where id = (select auth.uid());
+  select * into v_order from public.orders where id = p_order_id for update;
+  if not found then raise exception 'Order not found.' using errcode = 'P0002'; end if;
+  if v_order.payment_method <> 'cod' then
+    raise exception 'Manual COD refund confirmation is only allowed for COD orders. Razorpay orders must be confirmed via Razorpay.' using errcode = 'P0001';
+  end if;
+  if v_order.payment_status = 'refunded' then
+    raise exception 'COD order % has already been refunded.', v_order.order_number using errcode = 'P0001';
+  end if;
+  if v_order.payment_status not in ('cod_collected', 'refund_pending') then
+    raise exception 'Only collected or refund-pending COD orders can be confirmed refunded.' using errcode = 'P0001';
+  end if;
+  if exists (select 1 from public.order_items oi where oi.order_id = v_order.id and (oi.earnings_status = 'paid_out' or oi.payout_id is not null)) then
+    raise exception 'Cannot confirm COD refund because seller earnings have already been paid out.' using errcode = 'P0001';
+  end if;
+  v_reason := nullif(trim(coalesce(p_reason, '')), '');
+  update public.payments
+    set status = 'refunded',
+        metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object(
+          'refund_type', 'cod_manual_confirmed',
+          'cod_refund_reference', v_ref,
+          'cod_refund_verified_by', coalesce(v_admin_email, 'admin'),
+          'cod_refund_confirmed_at', now(),
+          'refund_reason', coalesce(v_reason, metadata ->> 'refund_reason')
+        )
+  where order_id = v_order.id and provider = 'cod' and status in ('captured', 'refund_pending');
+  update public.order_items set fulfillment_status = 'refunded', earnings_status = 'void' where order_id = v_order.id;
+  update public.orders
+    set status = 'refunded',
+        payment_status = 'refunded',
+        notes = coalesce(notes || E'\n', '') || 'Manual COD refund confirmed (ref: ' || v_ref || ')'
+          || case when v_reason is not null then ' — ' || v_reason else '' end
+  where id = v_order.id;
+  return jsonb_build_object(
+    'id', v_order.id,
+    'order_number', v_order.order_number,
+    'status', 'refunded',
+    'payment_status', 'refunded',
+    'refund_type', 'cod_manual_confirmed',
+    'refund_reference', v_ref
+  );
+end; $$;
+revoke all on function public.admin_confirm_cod_refund(uuid, text, text) from public, anon;
+grant execute on function public.admin_confirm_cod_refund(uuid, text, text) to authenticated;
 
 create or replace function public.admin_archive_order(p_order_id uuid, p_reason text default null)
 returns jsonb language plpgsql security definer set search_path = '' as $$
@@ -1259,9 +1482,26 @@ begin
   if not found then raise exception 'Payout not found.' using errcode = 'P0002'; end if;
   if v_payout.status in ('completed', 'failed', 'cancelled') then raise exception 'Payout already finalized (%).', v_payout.status using errcode = 'P0001'; end if;
   if v_status in ('processing', 'completed') and v_payout.payment_method_id is not null then
-    select is_verified, is_active into v_method from public.seller_payment_methods where id = v_payout.payment_method_id;
-    if found and (not v_method.is_active or not v_method.is_verified) then
-      raise exception 'Destination payout method is unverified or inactive. Reverify before processing this payout.' using errcode = 'P0001';
+    select method_type, upi_id, account_holder_name, bank_name, account_number_last4, ifsc_code, is_verified, is_active
+      into v_method
+    from public.seller_payment_methods
+    where id = v_payout.payment_method_id;
+
+    if not found or not v_method.is_active or not v_method.is_verified then
+      raise exception 'Destination payout method is unverified, inactive, or missing. Reverify before processing this payout.' using errcode = 'P0001';
+    end if;
+
+    if not private.payout_snapshot_matches_method(
+      v_payout.destination_snapshot,
+      v_method.method_type,
+      v_method.upi_id,
+      v_method.account_holder_name,
+      v_method.bank_name,
+      v_method.account_number_last4,
+      v_method.ifsc_code
+    ) then
+      raise exception 'Payout destination changed after this payout was requested. Fail/cancel this payout and submit a new request against the reverified destination.'
+        using errcode = 'P0001';
     end if;
   end if;
   v_utr := nullif(trim(coalesce(p_utr_number, '')), '');

@@ -845,6 +845,10 @@ export type Database = {
         Args: { p_order_id: string; p_reason?: string }
         Returns: Json
       }
+      admin_confirm_cod_refund: {
+        Args: { p_order_id: string; p_reason?: string; p_refund_reference: string }
+        Returns: Json
+      }
       admin_delete_order: { Args: { p_order_id: string }; Returns: Json }
       admin_delete_product: { Args: { p_product_id: string }; Returns: Json }
       admin_mark_cod_collected: { Args: { p_order_id: string }; Returns: Json }
@@ -927,6 +931,16 @@ export type Database = {
           p_razorpay_order_id: string
           p_razorpay_payment_id: string
           p_upi_vpa_masked?: string
+        }
+        Returns: Json
+      }
+      mark_razorpay_refund_confirmed: {
+        Args: {
+          p_event_id?: string
+          p_metadata?: Json
+          p_razorpay_payment_id: string
+          p_razorpay_refund_id: string
+          p_refund_amount_minor?: number
         }
         Returns: Json
       }
