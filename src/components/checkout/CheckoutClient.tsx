@@ -86,12 +86,11 @@ export function CheckoutClient() {
     }
     let active = true;
     setLoadingBuyProduct(true);
-    fetch(`/api/catalog`)
+    fetch(`/api/catalog?slug=${encodeURIComponent(buySlug)}`)
       .then((r) => r.json())
-      .then((data: { products?: Product[] }) => {
+      .then((data: { product?: Product | null }) => {
         if (!active) return;
-        const found = (data.products ?? []).find((p) => p.slug === buySlug) ?? null;
-        setBuyProduct(found);
+        setBuyProduct(data.product ?? null);
       })
       .catch(() => {
         if (active) setBuyProduct(null);

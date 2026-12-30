@@ -6,7 +6,7 @@ import { PromoBanner } from "@/components/home/PromoBanner";
 import { TrustFeatures } from "@/components/home/TrustFeatures";
 import { fetchStorefrontCatalog } from "@/lib/catalog/queries";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 30;
 
 export default async function HomePage() {
   const { categories, products, vendors } = await fetchStorefrontCatalog();

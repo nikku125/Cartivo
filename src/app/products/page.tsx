@@ -6,7 +6,7 @@ export const metadata = {
   title: "Shop All Products",
 };
 
-export const dynamic = "force-dynamic";
+export const revalidate = 30;
 
 export default async function ProductsPage() {
   const { products, categories, vendors } = await fetchStorefrontCatalog();

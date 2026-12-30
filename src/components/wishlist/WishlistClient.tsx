@@ -19,7 +19,7 @@ import { formatCurrency } from "@/lib/utils";
 
 export function WishlistClient() {
   const router = useRouter();
-  const { user } = useAuth();
+  const { user, ensureSession } = useAuth();
   const { showToast } = useToast();
   const { wishlistProducts: savedProducts, toggleWishlist, addToCart } = useCart();
 
@@ -164,9 +164,10 @@ export function WishlistClient() {
                     <Button
                       size="sm"
                       className="h-10 w-full whitespace-nowrap px-2 text-xs"
-                      onClick={() => {
+                      onClick={async () => {
                         const checkoutUrl = `/checkout?mode=buy&product=${encodeURIComponent(product.slug)}&qty=1`;
-                        if (!user) {
+                        const activeUser = await ensureSession();
+                        if (!activeUser) {
                           showToast("Please sign in or register to buy this product.", "info");
                           router.push(`/login?next=${encodeURIComponent(checkoutUrl)}`);
                           return;

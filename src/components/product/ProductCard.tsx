@@ -17,7 +17,7 @@ interface ProductCardProps {
 
 export function ProductCard({ product, className }: ProductCardProps) {
   const router = useRouter();
-  const { user } = useAuth();
+  const { user, ensureSession } = useAuth();
   const { addToCart, toggleWishlist, isWishlisted } = useCart();
   const { showToast } = useToast();
   const saved = isWishlisted(product.id);
@@ -31,17 +31,19 @@ export function ProductCard({ product, className }: ProductCardProps) {
     router.push(`/login?next=${encodeURIComponent(nextPath)}`);
   };
 
-  const handleAddToCart = () => {
-    if (!user) {
+  const handleAddToCart = async () => {
+    const activeUser = user ?? (await ensureSession());
+    if (!activeUser) {
       requireLogin(`/products/${product.slug}`);
       return;
     }
-    addToCart(product, 1);
+    void addToCart(product, 1);
   };
 
-  const handleBuyNow = () => {
+  const handleBuyNow = async () => {
     const checkoutUrl = `/checkout?mode=buy&product=${encodeURIComponent(product.slug)}&qty=1`;
-    if (!user) {
+    const activeUser = await ensureSession();
+    if (!activeUser) {
       requireLogin(checkoutUrl);
       return;
     }

@@ -129,7 +129,7 @@ function mapDbOrderStatus(status: string): Order["status"] {
 }
 
 export function CartProvider({ children }: { children: ReactNode }) {
-  const { user, loading: authLoading } = useAuth();
+  const { user, loading: authLoading, refreshUser } = useAuth();
   const { showToast } = useToast();
 
   const [items, setItems] = useState<CartItem[]>([]);
@@ -200,6 +200,11 @@ export function CartProvider({ children }: { children: ReactNode }) {
     }
     try {
       const res = await tabFetch("/api/orders", { cache: "no-store" });
+      if (res.status === 401) {
+        void refreshUser();
+        setOrders([]);
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as {
         orders?: Array<{
@@ -261,7 +266,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore network errors
     }
-  }, [user]);
+  }, [user, refreshUser]);
 
   const loadSupabaseState = useCallback(
     async (userId: string) => {

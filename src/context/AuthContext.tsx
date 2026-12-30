@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { createClient } from "@/lib/supabase/client";
+import { clearTabAuthStorage, createClient } from "@/lib/supabase/client";
 import type { UserRole } from "@/types";
 
 export interface AuthUser {
@@ -26,6 +26,7 @@ interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   refreshUser: () => Promise<AuthUser | null>;
+  ensureSession: () => Promise<AuthUser | null>;
   signOut: () => Promise<void>;
   updateProfile: (patch: { name?: string; storeName?: string }) => Promise<void>;
 }
@@ -141,8 +142,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     if (!localSession?.user?.email) {
       reqIdRef.current += 1;
+      clearTabAuthStorage();
       commitUser(null);
       return null;
+    }
+
+    // Proactively refresh if expiring within 60 seconds
+    const nowSec = Math.floor(Date.now() / 1000);
+    let activeSession = localSession;
+    if (localSession.expires_at && localSession.expires_at <= nowSec + 60) {
+      const { data: refreshed, error: refreshErr } =
+        await supabase.auth.refreshSession();
+      if (refreshErr || !refreshed.session?.user?.email) {
+        reqIdRef.current += 1;
+        await supabase.auth.signOut({ scope: "local" });
+        clearTabAuthStorage();
+        commitUser(null);
+        return null;
+      }
+      activeSession = refreshed.session;
     }
 
     // Server-verify the JWT with Supabase Auth
@@ -156,25 +174,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         error.name === "AuthSessionMissingError" ||
         error.status === 401 ||
         error.status === 403 ||
-        /invalid jwt|session.*missing|token.*expired|user.*not found/i.test(
+        /invalid jwt|session.*missing|refresh.*token|token.*expired|user.*not found/i.test(
           error.message
         );
 
       if (isAuthInvalid) {
         reqIdRef.current += 1;
         await supabase.auth.signOut({ scope: "local" });
+        clearTabAuthStorage();
         commitUser(null);
         return null;
       }
-      // Transient network error while tab has a local session -> load profile using localSession user
+      // Transient network error while tab has a local session -> load profile using activeSession user
       return await loadUserProfile(
-        localSession.user.id,
-        localSession.user.email
+        activeSession.user.id,
+        activeSession.user.email!
       );
     }
 
     if (!authUser?.email) {
       reqIdRef.current += 1;
+      clearTabAuthStorage();
       commitUser(null);
       return null;
     }
@@ -191,6 +211,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setLoading(false);
     }
   }, [verifyCurrentTabSession]);
+
+  // Guarantees callers (e.g. Buy Now) have a verified, unexpired session before proceeding
+  const ensureSession = useCallback(async (): Promise<AuthUser | null> => {
+    if (initPromiseRef.current) {
+      await initPromiseRef.current;
+    }
+    const supabase = createClient();
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+
+    if (!session?.user?.email) {
+      clearTabAuthStorage();
+      commitUser(null);
+      return null;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (session.expires_at && session.expires_at <= nowSec + 60) {
+      return await refreshUser();
+    }
+
+    if (userRef.current && userRef.current.id === session.user.id) {
+      return userRef.current;
+    }
+
+    return await refreshUser();
+  }, [commitUser, refreshUser]);
 
   useEffect(() => {
     let active = true;
@@ -241,9 +289,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     });
 
+    // Re-verify expired tokens on bfcache restore (Back/Forward) or when tab returns to focus
+    const handleVisibilityOrPageShow = () => {
+      if (document.visibilityState === "visible") {
+        void verifyCurrentTabSession();
+      }
+    };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        void verifyCurrentTabSession();
+      }
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    document.addEventListener("visibilitychange", handleVisibilityOrPageShow);
+
     return () => {
       active = false;
       subscription.unsubscribe();
+      window.removeEventListener("pageshow", handlePageShow);
+      document.removeEventListener("visibilitychange", handleVisibilityOrPageShow);
     };
   }, [verifyCurrentTabSession, loadUserProfile, commitUser]);
 
@@ -251,6 +315,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     reqIdRef.current += 1;
     const supabase = createClient();
     await supabase.auth.signOut({ scope: "local" });
+    clearTabAuthStorage();
     commitUser(null);
   }, [commitUser]);
 
@@ -286,6 +351,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user,
         loading,
         refreshUser,
+        ensureSession,
         signOut,
         updateProfile,
       }}

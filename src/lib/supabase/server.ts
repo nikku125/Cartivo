@@ -7,6 +7,22 @@ import type { Database } from "@/types/database";
 
 type CookieToSet = { name: string; value: string; options: CookieOptions };
 
+/**
+ * Stateless, cookie-free Supabase client for PUBLIC read-only catalog data.
+ * Never calls cookies(), allowing Next.js / Edge caches to safely cache public
+ * storefront queries without leaking any user-specific data.
+ */
+export function createPublicClient(): SupabaseClient<Database> {
+  const { url, publishableKey } = getSupabaseConfig();
+  return createSupabaseJsClient<Database>(url, publishableKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
 export async function createClient() {
   const cookieStore = await cookies();
   const { url, publishableKey } = getSupabaseConfig();

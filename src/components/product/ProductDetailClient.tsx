@@ -39,7 +39,7 @@ export function ProductDetailClient({
   relatedProducts,
 }: ProductDetailClientProps) {
   const router = useRouter();
-  const { user } = useAuth();
+  const { user, ensureSession } = useAuth();
   const { addToCart, toggleWishlist, isWishlisted } = useCart();
   const { showToast } = useToast();
   const [activeImage, setActiveImage] = useState(0);
@@ -245,15 +245,16 @@ export function ProductDetailClient({
                 size="lg"
                 disabled={product.stock <= 0}
                 className="min-w-0 flex-1 whitespace-nowrap"
-                onClick={() => {
-                  if (!user) {
+                onClick={async () => {
+                  const activeUser = user ?? (await ensureSession());
+                  if (!activeUser) {
                     showToast("Please sign in or register to add items to cart.", "info");
                     router.push(
                       `/login?next=${encodeURIComponent(`/products/${product.slug}`)}`
                     );
                     return;
                   }
-                  addToCart(product, quantity, selectedVariants);
+                  void addToCart(product, quantity, selectedVariants);
                 }}
               >
                 <ShoppingBag className="h-4.5 w-4.5 shrink-0" />
@@ -278,9 +279,10 @@ export function ProductDetailClient({
               size="lg"
               disabled={product.stock <= 0}
               className="w-full whitespace-nowrap bg-slate-950 hover:bg-blue-700"
-              onClick={() => {
+              onClick={async () => {
                 const checkoutUrl = `/checkout?mode=buy&product=${encodeURIComponent(product.slug)}&qty=${quantity}`;
-                if (!user) {
+                const activeUser = await ensureSession();
+                if (!activeUser) {
                   showToast("Please sign in or register to buy this product.", "info");
                   router.push(`/login?next=${encodeURIComponent(checkoutUrl)}`);
                   return;

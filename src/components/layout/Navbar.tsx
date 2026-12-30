@@ -51,14 +51,18 @@ export function Navbar() {
   const [currencyOpen, setCurrencyOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
 
+  // Load lightweight category list lazily ONLY when the mobile drawer opens on storefront routes
   useEffect(() => {
-    fetch("/api/catalog")
+    if (pathname.startsWith("/dashboard") || !mobileOpen || categories.length > 0) {
+      return;
+    }
+    fetch("/api/catalog?scope=categories")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { categories?: Category[] } | null) => {
         if (data?.categories) setCategories(data.categories);
       })
       .catch(() => {});
-  }, []);
+  }, [pathname, mobileOpen, categories.length]);
 
   const searchRef = useRef<HTMLDivElement>(null);
   const accountRef = useRef<HTMLDivElement>(null);

@@ -2,7 +2,47 @@ import { createClient as createSupabaseClient, type SupabaseClient } from "@supa
 import { getSupabaseConfig } from "@/lib/supabase/config";
 import type { Database } from "@/types/database";
 
-const TAB_AUTH_STORAGE_KEY = "cartivo-tab-auth-v1";
+export const TAB_AUTH_STORAGE_KEY = "cartivo-tab-auth-v1";
+
+function isValidStoredSession(raw: string): boolean {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return false;
+    const obj = parsed as { access_token?: unknown; refresh_token?: unknown };
+    return (
+      (typeof obj.access_token === "string" && obj.access_token.length > 0) ||
+      (typeof obj.refresh_token === "string" && obj.refresh_token.length > 0)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function clearTabAuthStorage(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(TAB_AUTH_STORAGE_KEY);
+    // Also remove PKCE verifier keys left behind by interrupted auth flows
+    window.sessionStorage.removeItem(`${TAB_AUTH_STORAGE_KEY}-code-verifier`);
+  } catch {
+    // Ignore errors
+  }
+}
+
+export function hasLocalTabSession(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const raw = window.sessionStorage.getItem(TAB_AUTH_STORAGE_KEY);
+    if (!raw) return false;
+    if (!isValidStoredSession(raw)) {
+      clearTabAuthStorage();
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Per-tab storage adapter backed strictly by window.sessionStorage.
@@ -15,7 +55,12 @@ const tabSessionStorage = {
   getItem(key: string): string | null {
     if (typeof window === "undefined") return null;
     try {
-      return window.sessionStorage.getItem(key);
+      const value = window.sessionStorage.getItem(key);
+      if (value && key === TAB_AUTH_STORAGE_KEY && !isValidStoredSession(value)) {
+        window.sessionStorage.removeItem(key);
+        return null;
+      }
+      return value;
     } catch {
       return null;
     }
@@ -74,13 +119,28 @@ export function createClient(): SupabaseClient<Database> {
 }
 
 /**
- * Returns the current tab's verified access token for attaching to Next.js API requests.
+ * Returns the current tab's verified, unexpired access token for Next.js API requests.
+ * Proactively refreshes if expiring within 60 seconds and clears dead sessions.
  */
 export async function getTabAccessToken(): Promise<string | null> {
   if (typeof window === "undefined") return null;
   const supabase = createClient();
   const { data } = await supabase.auth.getSession();
-  return data.session?.access_token ?? null;
+  const session = data.session;
+  if (!session) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (session.expires_at && session.expires_at <= nowSec + 60) {
+    const { data: refreshed, error } = await supabase.auth.refreshSession();
+    if (error || !refreshed.session) {
+      await supabase.auth.signOut({ scope: "local" });
+      clearTabAuthStorage();
+      return null;
+    }
+    return refreshed.session.access_token;
+  }
+
+  return session.access_token;
 }
 
 /**

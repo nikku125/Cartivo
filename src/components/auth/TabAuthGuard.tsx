@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { useAuth, type AuthUser } from "@/context/AuthContext";
+import {
+  clearTabAuthStorage,
+  hasLocalTabSession,
+} from "@/lib/supabase/client";
 import type { UserRole } from "@/types";
-
-const TAB_AUTH_STORAGE_KEY = "cartivo-tab-auth-v1";
 
 interface TabAuthGuardProps {
   requiredRole?: UserRole;
@@ -19,34 +21,44 @@ function getRoleHome(role: UserRole): string {
   return "/";
 }
 
-function hasLocalTabSession(): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    return Boolean(window.sessionStorage.getItem(TAB_AUTH_STORAGE_KEY));
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Protects routes using THIS tab's isolated sessionStorage Supabase JWT.
- * Never redirects to /login while this tab still holds a session waiting for verification.
+ * Re-verifies a stale local session at most ONCE before clearing it and
+ * redirecting to /login — prevents infinite "Verifying tab session..." loops.
  */
 export function TabAuthGuard({ requiredRole, children }: TabAuthGuardProps) {
   const { user, loading, refreshUser } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
+  const reverifyAttemptedRef = useRef(false);
+
+  useEffect(() => {
+    if (user) {
+      reverifyAttemptedRef.current = false;
+    }
+  }, [user]);
 
   useEffect(() => {
     if (loading) return;
 
     if (!user) {
-      // Safety net: if sessionStorage still has a session (e.g. after transient network blip),
-      // re-verify instead of bouncing an authenticated tab to "Sign In | Cartivo"!
-      if (hasLocalTabSession()) {
-        void refreshUser();
+      if (hasLocalTabSession() && !reverifyAttemptedRef.current) {
+        reverifyAttemptedRef.current = true;
+        void refreshUser().then((verified) => {
+          if (!verified) {
+            clearTabAuthStorage();
+            const fullPath =
+              typeof window !== "undefined"
+                ? `${pathname}${window.location.search}`
+                : pathname;
+            router.replace(`/login?next=${encodeURIComponent(fullPath)}`);
+          }
+        });
         return;
       }
+
+      // Clear any dead/corrupt token left in sessionStorage before redirecting
+      clearTabAuthStorage();
       const fullPath =
         typeof window !== "undefined"
           ? `${pathname}${window.location.search}`

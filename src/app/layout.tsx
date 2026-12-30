@@ -7,6 +7,7 @@ import { CartProvider } from "@/context/CartContext";
 import { Navbar } from "@/components/layout/Navbar";
 import { Footer } from "@/components/layout/Footer";
 import { CurrencyMain } from "@/components/layout/CurrencyMain";
+import { ChunkErrorRecovery } from "@/components/layout/ChunkErrorRecovery";
 import "./globals.css";
 
 const plusJakartaSans = Plus_Jakarta_Sans({
@@ -33,6 +34,7 @@ export default function RootLayout({
     <html lang="en" className={plusJakartaSans.variable}>
       <body className="flex min-h-screen flex-col font-sans antialiased">
         <ToastProvider>
+          <ChunkErrorRecovery />
           <AuthProvider>
             <CurrencyProvider>
               <CartProvider>

@@ -14,20 +14,30 @@ function applyNoCacheHeaders(response: NextResponse) {
  * Per-tab session isolation mode:
  * Standard browser cookies are profile-scoped and cannot distinguish Tab 1 (Customer)
  * from Tab 2 (Seller). Therefore, middleware strictly enforces no-cache headers on
- * protected and auth pages, while each tab authenticates via its own isolated
- * window.sessionStorage JWT verified against Supabase Auth + Postgres RLS.
+ * protected, auth, and private API routes, while leaving public catalog/static assets
+ * free to use safe revalidating cache headers.
  */
 export async function updateSession(request: NextRequest) {
   const response = NextResponse.next({ request });
   const pathname = request.nextUrl.pathname;
+
+  const isPublicApi =
+    pathname === "/api/catalog" ||
+    pathname === "/api/health/supabase" ||
+    pathname === "/api/payments/config";
 
   const isProtectedOrAuth =
     pathname.startsWith("/dashboard") ||
     pathname.startsWith("/profile") ||
     pathname.startsWith("/orders") ||
     pathname.startsWith("/checkout") ||
+    pathname.startsWith("/cart") ||
+    pathname.startsWith("/wishlist") ||
     pathname === "/login" ||
-    pathname === "/register";
+    pathname === "/register" ||
+    pathname === "/forgot-password" ||
+    pathname === "/reset-password" ||
+    (pathname.startsWith("/api/") && !isPublicApi);
 
   if (isProtectedOrAuth) {
     applyNoCacheHeaders(response);

@@ -1,4 +1,6 @@
-import { createClient } from "@/lib/supabase/server";
+import { cache } from "react";
+import { unstable_cache } from "next/cache";
+import { createPublicClient } from "@/lib/supabase/server";
 import type { Category, Product, Vendor } from "@/types";
 import type { Tables } from "@/types/database";
 
@@ -109,87 +111,127 @@ export function mapDbProduct(
   };
 }
 
-export async function fetchStorefrontCatalog() {
-  const supabase = await createClient();
+const loadStorefrontCatalogCached = unstable_cache(
+  async () => {
+    const supabase = createPublicClient();
 
-  const [catsRes, prodsRes, sellersRes] = await Promise.all([
-    supabase
-      .from("categories")
-      .select("*")
-      .eq("is_active", true)
-      .order("sort_order", { ascending: true }),
-    supabase
-      .from("products")
-      .select("*")
-      .eq("is_active", true)
-      .order("created_at", { ascending: false }),
-    supabase.rpc("get_public_sellers"),
-  ]);
+    const [catsRes, prodsRes, sellersRes] = await Promise.all([
+      supabase
+        .from("categories")
+        .select("*")
+        .eq("is_active", true)
+        .order("sort_order", { ascending: true }),
+      supabase
+        .from("products")
+        .select("*")
+        .eq("is_active", true)
+        .order("created_at", { ascending: false }),
+      supabase.rpc("get_public_sellers"),
+    ]);
 
-  const rawCats = catsRes.data ?? [];
-  const rawProds = prodsRes.data ?? [];
-  const rawSellers = (sellersRes.data ?? []) as PublicSellerRow[];
+    const rawCats = catsRes.data ?? [];
+    const rawProds = prodsRes.data ?? [];
+    const rawSellers = (sellersRes.data ?? []) as PublicSellerRow[];
 
-  const catMap = new Map(rawCats.map((c) => [c.id, c]));
-  const countByCat = new Map<string, number>();
-  const countBySeller = new Map<string, number>();
+    const catMap = new Map(rawCats.map((c) => [c.id, c]));
+    const countByCat = new Map<string, number>();
+    const countBySeller = new Map<string, number>();
 
-  for (const p of rawProds) {
-    if (p.category_id) {
-      countByCat.set(p.category_id, (countByCat.get(p.category_id) ?? 0) + 1);
+    for (const p of rawProds) {
+      if (p.category_id) {
+        countByCat.set(p.category_id, (countByCat.get(p.category_id) ?? 0) + 1);
+      }
+      countBySeller.set(p.seller_id, (countBySeller.get(p.seller_id) ?? 0) + 1);
     }
-    countBySeller.set(p.seller_id, (countBySeller.get(p.seller_id) ?? 0) + 1);
-  }
 
-  const vendors = rawSellers.map((s, idx) => ({
-    ...mapPublicSeller(s, idx),
-    productCount: countBySeller.get(s.id) ?? 0,
-  }));
-  const vendorMap = new Map(vendors.map((v) => [v.id, v]));
+    const vendors = rawSellers.map((s, idx) => ({
+      ...mapPublicSeller(s, idx),
+      productCount: countBySeller.get(s.id) ?? 0,
+    }));
+    const vendorMap = new Map(vendors.map((v) => [v.id, v]));
 
-  const categories = rawCats.map((c) =>
-    mapDbCategory(c, countByCat.get(c.id) ?? 0)
-  );
-  const products = rawProds.map((p) => mapDbProduct(p, catMap, vendorMap));
+    const categories = rawCats.map((c) =>
+      mapDbCategory(c, countByCat.get(c.id) ?? 0)
+    );
+    const products = rawProds.map((p) => mapDbProduct(p, catMap, vendorMap));
 
-  return { categories, products, vendors };
+    return { categories, products, vendors };
+  },
+  ["storefront-catalog-v1"],
+  { revalidate: 30, tags: ["catalog"] }
+);
+
+export const fetchStorefrontCatalog = cache(async () => {
+  return loadStorefrontCatalogCached();
+});
+
+export const fetchPublicCategories = cache(async () => {
+  const { categories } = await fetchStorefrontCatalog();
+  return categories;
+});
+
+function fallbackVendor(vendorId: string): Vendor {
+  return {
+    id: vendorId,
+    name: "Cartivo Seller",
+    slug: vendorId.slice(0, 8),
+    tagline: "Independent verified seller on Cartivo.",
+    rating: 4.8,
+    reviewCount: 0,
+    productCount: 1,
+    verified: false,
+    location: "Cartivo Marketplace",
+    initials: "CS",
+    accentColor: "#0F172A",
+    joinedYear: new Date().getFullYear(),
+    responseTime: "< 2 hrs",
+  };
 }
 
-export async function fetchProductBySlug(slug: string) {
-  const supabase = await createClient();
-  const { data: row } = await supabase
-    .from("products")
-    .select("*")
-    .eq("slug", slug)
-    .eq("is_active", true)
-    .maybeSingle();
-
-  if (!row) return null;
-
+export const fetchProductBySlug = cache(async (slug: string) => {
   const { categories, products, vendors } = await fetchStorefrontCatalog();
-  const product = products.find((p) => p.id === row.id);
-  if (!product) return null;
+  let product = products.find((p) => p.slug === slug);
+
+  // Fallback direct lookup so newly published products open immediately even inside the 30s cache window
+  if (!product) {
+    const supabase = createPublicClient();
+    const { data: row } = await supabase
+      .from("products")
+      .select("*")
+      .eq("slug", slug)
+      .eq("is_active", true)
+      .maybeSingle();
+
+    if (!row) return null;
+
+    const catMap = new Map<string, DbCategory>(
+      categories.map((c) => [
+        c.id,
+        {
+          id: c.id,
+          name: c.name,
+          slug: c.slug,
+          description: c.description,
+          image_url: c.image,
+          parent_id: null,
+          is_active: true,
+          sort_order: 0,
+          created_at: "",
+          updated_at: "",
+        },
+      ])
+    );
+    const vendorMap = new Map(vendors.map((v) => [v.id, v]));
+    product = mapDbProduct(row, catMap, vendorMap);
+  }
 
   const vendor =
-    vendors.find((v) => v.id === product.vendorId) ?? {
-      id: product.vendorId,
-      name: "Cartivo Seller",
-      slug: product.vendorId.slice(0, 8),
-      tagline: "Independent verified seller on Cartivo.",
-      rating: 4.8,
-      reviewCount: 0,
-      productCount: 1,
-      verified: false,
-      location: "Cartivo Marketplace",
-      initials: "CS",
-      accentColor: "#0F172A",
-      joinedYear: new Date().getFullYear(),
-      responseTime: "< 2 hrs",
-    };
+    vendors.find((v) => v.id === product.vendorId) ??
+    fallbackVendor(product.vendorId);
 
   const relatedProducts = products
     .filter((p) => p.id !== product.id)
     .slice(0, 4);
 
   return { product, vendor, relatedProducts, categories };
-}
+});

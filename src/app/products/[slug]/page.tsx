@@ -2,7 +2,7 @@ import { notFound } from "next/navigation";
 import { fetchProductBySlug } from "@/lib/catalog/queries";
 import { ProductDetailClient } from "@/components/product/ProductDetailClient";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 30;
 
 export async function generateMetadata({
   params,
